@@ -366,6 +366,7 @@
       <label class="field"><span>Username</span><input id="lu" autocomplete="username" required></label>
       <label class="field"><span>Password</span><input id="lp" type="password" autocomplete="current-password" required></label>
       <label class="field hidden" id="codeWrap"><span>6-digit code from your authenticator app</span><input id="lc" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label>
+      <label class="check hidden" id="rememberWrap"><input type="checkbox" id="lr"> Don't ask for a code on this device for 30 days</label>
       <button class="btn btn-primary btn-block">Sign in</button>
       <div class="err" id="loginErr" role="alert"></div>
       <p class="muted" id="loginVer" style="font-size:12px;margin-top:28px"></p>
@@ -962,10 +963,10 @@ function fmtId(id) { return String(id).replace(/(\d{3})(?=\d)/g, '$1 '); }
 $('#loginForm').addEventListener('submit', async (e) => {
   e.preventDefault(); $('#loginErr').textContent = '';
   try {
-    await api('/api/login', { method: 'POST', body: { username: $('#lu').value, password: $('#lp').value, code: $('#lc').value, tenant: loginTenant } });
+    await api('/api/login', { method: 'POST', body: { username: $('#lu').value, password: $('#lp').value, code: $('#lc').value, tenant: loginTenant, remember: $('#lr').checked } });
     start();
   } catch (err) {
-    if (err.data && err.data.need_code) { $('#codeWrap').classList.remove('hidden'); $('#lc').focus(); return; }
+    if (err.data && err.data.need_code) { $('#codeWrap').classList.remove('hidden'); $('#rememberWrap').classList.remove('hidden'); $('#lc').focus(); return; }
     $('#loginErr').textContent = err.message;
   }
 });

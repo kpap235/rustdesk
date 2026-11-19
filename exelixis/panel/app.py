@@ -475,6 +475,33 @@ def read_session(token: str) -> Optional[tuple]:
         return None
 
 
+# "Trust this device" for 2FA: after a correct code, this device may skip the
+# code for TRUST_DAYS. The token is bound to the user's session_gen, so changing
+# the password, role or 2FA (which bumps session_gen) forgets all trusted devices.
+TRUST_DAYS = int(os.environ.get("PANEL_TRUST_DAYS", "30"))
+
+
+def sign_trust(uid: int, gen: int) -> str:
+    exp = int(time.time()) + TRUST_DAYS * 86400
+    payload = f"trust.{uid}.{gen}.{exp}"
+    sig = hmac.new(SESSION_SECRET, payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def read_trust(token: str) -> Optional[tuple]:
+    try:
+        kind, uid, gen, exp, sig = token.split(".")
+        if kind != "trust":
+            return None
+        payload = f"trust.{uid}.{gen}.{exp}"
+        good = hmac.new(SESSION_SECRET, payload.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(good, sig) or int(exp) < time.time():
+            return None
+        return int(uid), int(gen)
+    except Exception:
+        return None
+
+
 def client_ip(request: Request) -> str:
     fwd = request.headers.get("x-forwarded-for", "")
     return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "")
@@ -737,6 +764,7 @@ class LoginIn(BaseModel):
     password: str
     code: str = ""
     tenant: str = ""
+    remember: bool = False  # trust this device so it skips the 2FA code next time
 
 
 @app.post("/api/login")
@@ -755,16 +783,28 @@ def login(body: LoginIn, request: Request, response: Response):
     if not u or not check_pw(body.password, u["pw_hash"]):
         note_fail(key)
         raise HTTPException(401, "Wrong username or password")
+    set_trust = False
     if u["totp_secret"]:
-        if not body.code:
-            return JSONResponse({"need_code": True}, status_code=401)
-        if not pyotp.TOTP(u["totp_secret"]).verify(body.code.strip(), valid_window=1):
-            note_fail(key)
-            raise HTTPException(401, "Wrong 2FA code")
+        tr = read_trust(request.cookies.get("exs_trust", ""))
+        trusted = bool(tr and tr[0] == u["id"] and tr[1] == u["session_gen"])
+        if not trusted:
+            if not body.code:
+                return JSONResponse({"need_code": True}, status_code=401)
+            if not pyotp.TOTP(u["totp_secret"]).verify(body.code.strip(), valid_window=1):
+                note_fail(key)
+                raise HTTPException(401, "Wrong 2FA code")
+            set_trust = body.remember
+        else:
+            set_trust = True  # refresh the 30-day window on each trusted sign-in
     response.set_cookie(
         "exs_session", sign_session(u["id"], u["session_gen"]), httponly=True,
         secure=COOKIE_SECURE, samesite="strict", max_age=SESSION_HOURS * 3600,
     )
+    if set_trust:
+        response.set_cookie(
+            "exs_trust", sign_trust(u["id"], u["session_gen"]), httponly=True,
+            secure=COOKIE_SECURE, samesite="strict", max_age=TRUST_DAYS * 86400,
+        )
     audit(u["username"], "login", detail=client_ip(request), tenant_id=t["id"])
     return {"ok": True}
 

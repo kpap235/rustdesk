@@ -3,6 +3,14 @@
 The newest version is at the top; its number is the panel's version.
 To release a panel change: add a section here, then update the VPS.
 
+## 2.2.0 — 2026-11-19
+- **"Trust this device" for two-factor sign-in.** On the 2FA step there's now a
+  checkbox — *"Don't ask for a code on this device for 30 days"*. Tick it once and
+  that browser skips the authenticator code for 30 days (username + password are
+  still required every time). The trust is per device and is automatically forgotten
+  when the password, role or 2FA is changed. Length is configurable with
+  `PANEL_TRUST_DAYS` (default 30).
+
 ## 2.1.1 — 2026-11-14
 - **Security hardening** (full audit — XSS, SQL injection and more):
   - Fixed a **stored XSS**: a computer registered with a `"` in its ID or name could
