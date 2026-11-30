@@ -3,6 +3,44 @@
 The newest version is at the top; its number is the panel's version.
 To release a panel change: add a section here, then update the VPS.
 
+## 2.3.0 — 2026-11-30
+- **Strict code and security review — hardening release.** No setup changes; existing
+  sign-ins, passwords and two-factor keep working.
+- **Accounts**
+  - An administrator can no longer reset the password or two-factor of the **platform
+    owner** (that was a way to take the owner account over). A workspace can no longer be
+    left without an active administrator, and nobody can change their own role.
+  - **Two-factor secrets are stored encrypted** (existing ones are encrypted at start-up).
+    Setting up two-factor now asks for your password, an existing two-factor cannot be
+    silently replaced from an open session, and a code cannot be used twice.
+  - New workspace rule (Technicians page, admins): **"Require two-factor sign-in for
+    everyone"** — accounts without it can only reach the set-up screen.
+  - **Sign out really ends the session** on the server (a copied cookie stops working).
+    Changing only a display name no longer signs that person out.
+  - Sign-in throttling can no longer be dodged with a forged address header; there is also
+    a per-account limit, and an unknown username takes as long as a wrong password.
+    Passwords are hashed with a stronger setting (old hashes upgrade at next sign-in).
+- **Computers**
+  - A registered computer can no longer **replace or delete another computer's entry** by
+    reporting a different ID; a real ID change keeps its session history.
+  - Re-registering keeps the name and phone a technician typed. Registrations and wrong
+    enrollment tokens are rate-limited; IDs must look like IDs.
+  - **Showing access passwords** is limited to 15 per 10 minutes per account (logged when
+    blocked), and a shown password disappears after 30 seconds or when the dialog closes.
+- **Roles and figures**
+  - Technicians can no longer move a computer to another customer (that changes billing).
+  - Supervisors no longer see sessions or activity of computers hidden from them.
+  - **Removing a computer no longer erases its hours and charges** from the dashboard and
+    statistics. Extreme dates no longer break the statistics export.
+- **Platform**
+  - Enrollment tokens are no longer sent with the workspace list (only in a workspace's
+    build config). Inactive workspaces are refused by the app endpoints.
+  - The GitHub "latest app version" lookup no longer runs while the database is locked and
+    its failures are cached, so a slow GitHub cannot stall the panel.
+  - Request size limits, two more security headers, no server banner; the container runs
+    with all Linux capabilities dropped and the data folder is private to the panel user.
+  - All Python dependencies updated (the old pins had 26 published vulnerabilities; now 0).
+
 ## 2.2.0 — 2026-11-19
 - **"Trust this device" for two-factor sign-in.** On the 2FA step there's now a
   checkbox — *"Don't ask for a code on this device for 30 days"*. Tick it once and

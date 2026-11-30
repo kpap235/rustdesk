@@ -366,7 +366,7 @@
       <label class="field"><span>Username</span><input id="lu" autocomplete="username" required></label>
       <label class="field"><span>Password</span><input id="lp" type="password" autocomplete="current-password" required></label>
       <label class="field hidden" id="codeWrap"><span>6-digit code from your authenticator app</span><input id="lc" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label>
-      <label class="check hidden" id="rememberWrap"><input type="checkbox" id="lr"> Don't ask for a code on this device for 30 days</label>
+      <label class="check hidden" id="rememberWrap"><input type="checkbox" id="lr"> <span id="lrText">Don't ask for a code on this device for 30 days</span></label>
       <button class="btn btn-primary btn-block">Sign in</button>
       <div class="err" id="loginErr" role="alert"></div>
       <p class="muted" id="loginVer" style="font-size:12px;margin-top:28px"></p>
@@ -554,6 +554,10 @@
         <div><h1 class="slant">Technicians</h1><p>Everyone who can sign in to this console.</p></div>
         <button class="btn btn-primary" id="addUser">Add technician</button>
       </div>
+      <label class="checkrow admin-only" id="req2faRow">
+        <input type="checkbox" id="req2fa">
+        <span>Require two-factor sign-in for everyone <small>(anyone without it must set it up at their next sign-in before they can use the console)</small></span>
+      </label>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Name</th><th>Username</th><th>Role</th><th>Two-factor</th><th>Status</th><th></th></tr></thead>
@@ -669,8 +673,11 @@
             <p class="lead"><span class="tag">On</span>&nbsp; Every sign-in asks for a code from your phone. If you change phones, ask an administrator to reset it.</p>
           </div>
           <div id="tfaOff">
+            <div class="req hidden" id="forced2fa" role="status" style="margin-bottom:14px"><div class="txt"><strong>Two-factor sign-in is required here</strong><div class="sub">Set it up below to start using the console.</div></div></div>
             <p class="lead">This console opens every customer's computer, so protect it with a code from your phone.</p>
+            <label class="field" id="tfaPwWrap"><span>Your password, to confirm it is you</span><input type="password" id="tfaPw" autocomplete="current-password"></label>
             <button class="btn btn-primary" id="tfaStart">Set up two-factor</button>
+            <div class="err" id="tfaStartErr" role="alert"></div>
             <div id="tfaSetup" class="hidden">
               <p class="lead">Open Google Authenticator or Microsoft Authenticator, tap <b>+</b> and scan this code. Then type the 6 digits it shows.</p>
               <div class="qr" id="tfaQr"></div>
@@ -979,6 +986,7 @@ async function start() {
     brand = await fetchBrand(loginTenant);
     if (!brand && loginTenant) $('#loginLead').textContent = 'Unknown workspace. Check the sign-in link.';
     else applyLoginBrand(brand);
+    if (brand && brand.trust_days) $('#lrText').textContent = `Don't ask for a code on this device for ${brand.trust_days} days`;
     $('#login').classList.remove('hidden'); $('#app').classList.add('hidden'); $('#lu').focus();
     fetch('/healthz').then(r => r.json()).then(h => { if (h.version) $('#loginVer').textContent = `Panel version ${h.version}`; }).catch(() => {});
     return;
@@ -991,6 +999,14 @@ async function start() {
   document.querySelectorAll('.manager-only').forEach(el => el.classList.toggle('hidden', me.role === 'tech'));
   document.querySelectorAll('.super-only').forEach(el => el.classList.toggle('hidden', !me.superadmin));
   $('#tfaOn').classList.toggle('hidden', !me.totp); $('#tfaOff').classList.toggle('hidden', me.totp);
+  $('#req2fa').checked = !!me.require_2fa;
+  if (me.must_setup_2fa) {
+    // This workspace requires two-factor: until it is set up, only My account is usable.
+    document.querySelectorAll('.rail nav button').forEach(b => b.classList.toggle('hidden', b.dataset.tab !== 'account'));
+    document.querySelector('.rail nav button[data-tab="account"]').click();
+    $('#forced2fa').classList.remove('hidden');
+    return;
+  }
   loadDashboard();
   loadCustomers();
   loadDevices(); setInterval(loadDevices, 30000);
@@ -1150,19 +1166,27 @@ function openDevice(id) {
   $('#dlgCustomer').innerHTML = '<option value="0">— Unassigned —</option>' +
     customersCache.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
   $('#dlgCustomer').value = d.customer_id || 0;
+  $('#dlgCustomer').disabled = me.role === 'tech';
   $('#devDlg').showModal();
 }
+// A revealed access password is cleared from the page after 30 seconds and whenever
+// the dialog closes, so it is not left on screen or in the page for someone else.
+let pwHideTimer = null;
+function hideRevealedPw() { clearTimeout(pwHideTimer); $('#dlgPw').value = ''; }
+$('#devDlg').addEventListener('close', hideRevealedPw);
 $('#dlgReveal').onclick = async () => {
-  try { const r = await api(`/api/devices/${encodeURIComponent(editId)}/reveal`, { method: 'POST' }); $('#dlgPw').value = r.password || 'None stored'; }
-  catch (err) { toast(err.message); }
+  try {
+    const r = await api(`/api/devices/${encodeURIComponent(editId)}/reveal`, { method: 'POST' });
+    $('#dlgPw').value = r.password || 'None stored';
+    clearTimeout(pwHideTimer); pwHideTimer = setTimeout(hideRevealedPw, 30000);
+  } catch (err) { toast(err.message); }
 };
 $('#dlgCancel').onclick = () => $('#devDlg').close();
 $('#devForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
     const body = { name: $('#dlgName').value, phone: $('#dlgPhone').value, notes: $('#dlgNotes').value };
-    body.customer_id = +$('#dlgCustomer').value;
-    if (me.role === 'admin' || me.role === 'supervisor') body.hidden = $('#dlgHidden').checked;
+    if (me.role === 'admin' || me.role === 'supervisor') { body.customer_id = +$('#dlgCustomer').value; body.hidden = $('#dlgHidden').checked; }
     if (me.role === 'admin') body.hidden_sup = $('#dlgHiddenSup').checked;
     await api(`/api/devices/${encodeURIComponent(editId)}`, { method: 'PATCH', body });
     $('#devDlg').close(); loadDevices(); toast('Changes saved');
@@ -1200,14 +1224,20 @@ $('#pwForm').addEventListener('submit', async (e) => {
   catch (err) { $('#pwErr').textContent = err.message; }
 });
 $('#tfaStart').onclick = async () => {
-  const r = await api('/api/me/2fa/start', { method: 'POST' });
+  $('#tfaStartErr').textContent = '';
+  let r;
+  try { r = await api('/api/me/2fa/start', { method: 'POST', body: { password: $('#tfaPw').value } }); }
+  catch (err) { $('#tfaStartErr').textContent = err.message; return; }
+  $('#tfaPw').value = '';
   $('#tfaQr').innerHTML = r.svg; $('#tfaSecret').textContent = r.secret.replace(/(.{4})/g, '$1 ').trim();
-  $('#tfaSetup').classList.remove('hidden'); $('#tfaStart').classList.add('hidden'); $('#tfaCode').focus();
+  $('#tfaSetup').classList.remove('hidden'); $('#tfaStart').classList.add('hidden'); $('#tfaPwWrap').classList.add('hidden'); $('#tfaCode').focus();
 };
 $('#tfaConfirm').onclick = async () => {
   $('#tfaErr').textContent = '';
   try {
     await api('/api/me/2fa/confirm', { method: 'POST', body: { code: $('#tfaCode').value } }); me.totp = true;
+    $('#tfaQr').innerHTML = ''; $('#tfaSecret').textContent = '';
+    if (me.must_setup_2fa) { location.reload(); return; }
     $('#tfaOn').classList.remove('hidden'); $('#tfaOff').classList.add('hidden'); toast('Two-factor sign-in turned on');
   } catch (err) { $('#tfaErr').textContent = err.message; }
 };
@@ -1226,6 +1256,15 @@ async function loadUsers() {
     </tr>`).join('');
 }
 $('#addUser').onclick = () => openUser(null);
+$('#req2fa').onchange = async () => {
+  const want = $('#req2fa').checked;
+  if (want && !me.totp && !confirm('You have not set up two-factor yourself yet. If you turn this on, you will be asked to set it up right away. Continue?')) { $('#req2fa').checked = false; return; }
+  try {
+    await api('/api/security', { method: 'PUT', body: { require_2fa: want } });
+    me.require_2fa = want; toast(want ? 'Two-factor is now required for everyone' : 'Two-factor is no longer required');
+    if (want && !me.totp) location.reload();
+  } catch (err) { toast(err.message); $('#req2fa').checked = !want; }
+};
 $('#userRows').addEventListener('click', (e) => { const b = e.target.closest('[data-user]'); if (b) openUser(users.find(u => u.id == b.dataset.user)); });
 function openUser(u) {
   editUser = u; $('#userErr').textContent = '';
@@ -1506,6 +1545,8 @@ const actionNames = {
   'delete': 'Removed computer', 'register': 'New computer', 're-register': 'Computer registered again', 'manual-add': 'Added computer by hand',
   'id-changed': 'Computer ID changed', 'password-updated': 'Access password updated', 'user-create': 'Added technician',
   'user-edit': 'Changed technician', 'downloads-edit': 'Changed download links', 'password-change': 'Changed own password', '2fa-enabled': 'Turned on two-factor',
+  'reveal-blocked': 'Blocked: too many passwords viewed', 'security-edit': 'Changed two-factor rule', 'help-request': 'Asked for help',
+  'customer-create': 'Added customer', 'customer-edit': 'Changed customer', 'customer-delete': 'Deleted customer', 'billing-edit': 'Changed billing',
 };
 async function loadAudit() {
   const rows = await api('/api/audit');
@@ -1580,7 +1621,7 @@ function openTenant(t) {
     $('#tnRate').value = t.default_rate || 0; $('#tnCur').value = t.currency || '€';
     $('#tnDlExs').value = t.download_exsupport; $('#tnDlQk').value = t.download_quick; $('#tnDlAnd').value = t.download_android;
     $('#tnAppVer').value = t.app_version || '';
-    $('#tnToken').textContent = t.enroll_token;
+    $('#tnToken').textContent = '…';
     $('#tnActive').checked = !!t.active;
     $('#tnActiveRow').classList.toggle('hidden', t.id === 1);
     $('#tnLogoPrev').innerHTML = t.has_logo ? `<img src="${esc(t.logo_url)}?r=${Date.now()}" alt="">` : '<span class="muted" style="font-size:11px">no logo</span>';
@@ -1590,7 +1631,7 @@ function openTenant(t) {
   if (!$('#tenantDlg').open) $('#tenantDlg').showModal();
 }
 async function loadTenantConfig(id) {
-  try { const cfg = await api(`/api/admin/tenants/${id}/config`); $('#tnConfig').textContent = JSON.stringify(cfg, null, 2); }
+  try { const cfg = await api(`/api/admin/tenants/${id}/config`); $('#tnConfig').textContent = JSON.stringify(cfg, null, 2); $('#tnToken').textContent = cfg.enroll_token; }
   catch (e) { $('#tnConfig').textContent = '(unavailable)'; }
 }
 $('#tnCancel').onclick = () => $('#tenantDlg').close();
@@ -1614,7 +1655,7 @@ $('#tnLogoClear').onclick = async () => {
 $('#tnRotate').onclick = async () => {
   if (!editTenant || !confirm('Rotate the enrollment token? Apps already built with the old token will stop enrolling until rebuilt.')) return;
   try { const r = await api(`/api/admin/tenants/${editTenant.id}/rotate-token`, { method: 'POST' });
-    $('#tnToken').textContent = r.enroll_token; editTenant.enroll_token = r.enroll_token; loadTenantConfig(editTenant.id); toast('Token rotated'); }
+    $('#tnToken').textContent = r.enroll_token; loadTenantConfig(editTenant.id); toast('Token rotated'); }
   catch (e) { toast(e.message); }
 };
 $('#tnAddAdmin').onclick = async () => {

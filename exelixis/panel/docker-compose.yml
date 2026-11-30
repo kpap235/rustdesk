@@ -8,6 +8,11 @@ services:
     env_file: .env
     volumes:
       - ./data:/data
+    # The panel needs no Linux privileges at all: drop them and forbid regaining any.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
   caddy:
     image: caddy:2
     restart: unless-stopped

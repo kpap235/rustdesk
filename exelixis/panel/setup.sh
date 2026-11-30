@@ -24,7 +24,8 @@ PANEL_APP_URI=exsupport
 #EXUPDATES_KEY=
 EOT
 chmod 600 .env
-mkdir -p data && chmod 777 data
+# The database folder belongs to the panel's own user (uid 1001 in the container) only.
+mkdir -p data && chown 1001:1001 data && chmod 700 data
 echo
 echo "Created .env. Keep these safe:"
 echo "  Panel login:       admin / $ADMINPW   (change it after first login)"

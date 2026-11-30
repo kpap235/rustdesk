@@ -1,0 +1,7 @@
+.env
+data
+caddy-data
+__pycache__
+.ruff_cache
+*.db
+*.bak

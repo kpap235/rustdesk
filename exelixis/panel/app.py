@@ -284,6 +284,10 @@ def init_db() -> None:
                 created REAL NOT NULL,
                 updated REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS revoked_sessions (
+                sig TEXT PRIMARY KEY,
+                exp INTEGER NOT NULL
+            );
             """
         )
         _tenants_schema(c)
@@ -304,6 +308,14 @@ def init_db() -> None:
         # Make sure late-added columns exist on an already-multitenant DB.
         _add_col(c, "users", "superadmin", "INTEGER NOT NULL DEFAULT 0")
         _add_col(c, "tenants", "app_version", "TEXT NOT NULL DEFAULT ''")
+        _add_col(c, "tenants", "require_2fa", "INTEGER NOT NULL DEFAULT 0")
+
+        # Two-factor secrets written by older versions were plain text: encrypt them.
+        for row in c.execute("SELECT id, totp_secret FROM users WHERE totp_secret != ''").fetchall():
+            if _BASE32_RE.match(row["totp_secret"]):
+                c.execute("UPDATE users SET totp_secret=? WHERE id=?",
+                          (enc(row["totp_secret"]), row["id"]))
+        c.execute("DELETE FROM revoked_sessions WHERE exp < ?", (int(time.time()),))
 
         # Indexes last, once every table has its tenant_id column.
         c.executescript(
@@ -312,6 +324,8 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_sessions_rd ON sessions(tenant_id, rd_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started);
             CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(tenant_id, status);
+            CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit(tenant_id, id);
+            CREATE INDEX IF NOT EXISTS idx_audit_rd ON audit(tenant_id, rd_id, ts);
             """
         )
 
@@ -424,19 +438,80 @@ def audit(actor: str, action: str, rd_id: str = "", detail: str = "",
 
 
 # --- crypto helpers ----------------------------------------------------------
+# Passwords: scrypt. New hashes use N=2^15 ("scrypt2$<log2 N>$salt$hash"); hashes
+# from older versions ("scrypt$salt$hash", N=2^14) still verify and are upgraded
+# on the next successful sign-in.
+_SCRYPT_LOG_N = 15
+_SCRYPT_MAXMEM = 128 * 1024 * 1024
+
+
+def _scrypt(pw: str, salt: bytes, log_n: int) -> bytes:
+    return hashlib.scrypt(pw.encode(), salt=salt, n=2 ** log_n, r=8, p=1, dklen=32,
+                          maxmem=_SCRYPT_MAXMEM)
+
+
 def hash_pw(pw: str) -> str:
     salt = secrets.token_bytes(16)
-    h = hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
-    return "scrypt$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(h).decode()
+    h = _scrypt(pw, salt, _SCRYPT_LOG_N)
+    return (f"scrypt2${_SCRYPT_LOG_N}$" + base64.b64encode(salt).decode() + "$"
+            + base64.b64encode(h).decode())
 
 
 def check_pw(pw: str, stored: str) -> bool:
     try:
-        _, s, h = stored.split("$")
-        calc = hashlib.scrypt(pw.encode(), salt=base64.b64decode(s), n=2**14, r=8, p=1, dklen=32)
+        parts = stored.split("$")
+        if parts[0] == "scrypt2":
+            log_n, s, h = int(parts[1]), parts[2], parts[3]
+            if not 14 <= log_n <= 18:
+                return False
+        else:
+            _, s, h = parts
+            log_n = 14
+        calc = _scrypt(pw, base64.b64decode(s), log_n)
         return hmac.compare_digest(calc, base64.b64decode(h))
     except Exception:
         return False
+
+
+def pw_needs_rehash(stored: str) -> bool:
+    return not stored.startswith(f"scrypt2${_SCRYPT_LOG_N}$")
+
+
+# Checked when the account does not exist, so a wrong username costs the same
+# time as a wrong password (no username discovery by timing).
+_DUMMY_PW_HASH = hash_pw(secrets.token_urlsafe(16))
+
+
+# Two-factor secrets are stored encrypted (same key as the access passwords), so a
+# leaked database alone cannot be used to generate sign-in codes.
+_BASE32_RE = re.compile(r"^[A-Z2-7]+=*$")
+
+
+def totp_plain(stored: str) -> str:
+    if not stored:
+        return ""
+    return stored if _BASE32_RE.match(stored) else dec(stored)
+
+
+_totp_last: dict = {}
+
+
+def verify_totp(secret: str, code: str, uid: Optional[int] = None) -> bool:
+    """Checks a 6-digit code (±1 step). With uid, a code that was already used
+    (or an older one) is refused, so an observed code cannot be replayed."""
+    code = (code or "").strip().replace(" ", "")
+    if not secret or len(code) != 6 or not code.isdigit():
+        return False
+    totp = pyotp.TOTP(secret)
+    step = int(time.time()) // totp.interval
+    for counter in (step - 1, step, step + 1):
+        if hmac.compare_digest(totp.generate_otp(counter), code):
+            if uid is not None:
+                if _totp_last.get(uid, -1) >= counter:
+                    return False
+                _totp_last[uid] = counter
+            return True
+    return False
 
 
 def sha256(s: str) -> str:
@@ -457,20 +532,24 @@ def dec(s: str) -> str:
 
 
 def sign_session(uid: int, gen: int) -> str:
+    # The random part makes every sign-in a different token, so signing out one
+    # session never affects another one that started in the same second.
     exp = int(time.time()) + SESSION_HOURS * 3600
-    payload = f"{uid}.{gen}.{exp}"
+    payload = f"{uid}.{gen}.{exp}.{secrets.token_urlsafe(9)}"
     sig = hmac.new(SESSION_SECRET, payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
 
 def read_session(token: str) -> Optional[tuple]:
     try:
-        uid, gen, exp, sig = token.split(".")
-        payload = f"{uid}.{gen}.{exp}"
-        good = hmac.new(SESSION_SECRET, payload.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(good, sig) or int(exp) < time.time():
+        payload, sig = token.rsplit(".", 1)
+        parts = payload.split(".")
+        if len(parts) not in (3, 4):  # 3 = tokens issued before 2.3.0
             return None
-        return int(uid), int(gen)
+        good = hmac.new(SESSION_SECRET, payload.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(good, sig) or int(parts[2]) < time.time():
+            return None
+        return int(parts[0]), int(parts[1])
     except Exception:
         return None
 
@@ -502,24 +581,64 @@ def read_trust(token: str) -> Optional[tuple]:
         return None
 
 
+# How many reverse proxies sit in front of the panel (Caddy = 1). The client IP
+# is taken from that many entries from the right of X-Forwarded-For, which is the
+# part our own proxy wrote; anything a client puts in the header itself is ignored.
+PROXY_HOPS = int(os.environ.get("PANEL_PROXY_HOPS", "1"))
+
+
 def client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "")
-    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "")
+    parts = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+    if PROXY_HOPS > 0 and len(parts) >= PROXY_HOPS:
+        return parts[-PROXY_HOPS][:64]
+    return request.client.host if request.client else ""
 
 
-# --- login rate limiting -----------------------------------------------------
-_fails: dict = {}
+# --- rate limiting (in memory, bounded) --------------------------------------
+_rl: dict = {}
+_rl_lock = threading.Lock()
+_RL_MAX_KEYS = 20000
 
 
-def too_many_fails(key: str) -> bool:
+def rl_count(key: str, window: float) -> int:
     now = time.time()
-    recent = [t for t in _fails.get(key, []) if now - t < 900]
-    _fails[key] = recent
-    return len(recent) >= 8
+    with _rl_lock:
+        recent = [t for t in _rl.get(key, ()) if now - t < window]
+        if recent:
+            _rl[key] = recent
+        else:
+            _rl.pop(key, None)
+        return len(recent)
 
 
-def note_fail(key: str) -> None:
-    _fails.setdefault(key, []).append(time.time())
+def rl_add(key: str) -> None:
+    now = time.time()
+    with _rl_lock:
+        if len(_rl) >= _RL_MAX_KEYS:
+            for k in [k for k, v in _rl.items() if not v or now - v[-1] > 3600]:
+                del _rl[k]
+            if len(_rl) >= _RL_MAX_KEYS:
+                _rl.clear()
+        hits = _rl.setdefault(key, [])
+        hits.append(now)
+        del hits[:-200]
+
+
+def rl_hit(key: str, limit: int, window: float) -> bool:
+    """Counts one use of `key`; True when it is over the limit for the window."""
+    if rl_count(key, window) >= limit:
+        return True
+    rl_add(key)
+    return False
+
+
+def too_many_fails(key: str, limit: int = 8) -> bool:
+    return rl_count(key, 900) >= limit
+
+
+def note_fail(*keys: str) -> None:
+    for key in keys:
+        rl_add(key)
 
 
 # --- tenant helpers ----------------------------------------------------------
@@ -560,18 +679,28 @@ def tenant_downloads(t: sqlite3.Row) -> dict:
 
 
 # --- auth dependencies -------------------------------------------------------
+# When a workspace requires two-factor sign-in, an account that has not set it up
+# yet may only reach what it needs to set it up.
+_SETUP_2FA_PATHS = {"/api/me", "/api/me/2fa/start", "/api/me/2fa/confirm"}
+
+
 def current_user(request: Request) -> sqlite3.Row:
     tok = request.cookies.get("exs_session", "")
     sess = read_session(tok)
     if not sess:
         raise HTTPException(401, "Not logged in")
     with db() as c:
+        revoked = c.execute("SELECT 1 FROM revoked_sessions WHERE sig=?",
+                            (tok.rsplit(".", 1)[-1],)).fetchone()
         u = c.execute(
-            "SELECT u.*, t.slug AS tenant_slug, t.name AS tenant_name, t.active AS tenant_active "
+            "SELECT u.*, t.slug AS tenant_slug, t.name AS tenant_name, t.active AS tenant_active, "
+            "t.require_2fa AS require_2fa "
             "FROM users u JOIN tenants t ON t.id = u.tenant_id "
             "WHERE u.id=? AND u.active=1", (sess[0],)).fetchone()
-    if not u or u["session_gen"] != sess[1] or not u["tenant_active"]:
+    if revoked or not u or u["session_gen"] != sess[1] or not u["tenant_active"]:
         raise HTTPException(401, "Not logged in")
+    if u["require_2fa"] and not u["totp_secret"] and request.url.path not in _SETUP_2FA_PATHS:
+        raise HTTPException(403, "Set up two-factor sign-in first (My account)")
     return u
 
 
@@ -653,8 +782,19 @@ def device_by_secret(c, secret: str) -> Optional[sqlite3.Row]:
 
 
 # --- client (customer PC) API -----------------------------------------------
+# A RustDesk ID: digits, or a custom ID of letters/digits/_-. Anything else is
+# refused at the door, so no markup or control characters can ever be stored as an ID.
+RD_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.@-]{2,39}$"
+KIND_PATTERN = r"^(quick|full|manual)?$"
+
+
+def _clean(s: str) -> str:
+    """Drops control characters from text a device reports about itself."""
+    return "".join(ch for ch in s if ch.isprintable()).strip()
+
+
 class RegisterIn(BaseModel):
-    id: str = Field(min_length=3, max_length=40)
+    id: str = Field(pattern=RD_ID_PATTERN)
     name: str = Field(min_length=1, max_length=120)
     phone: str = Field(default="", max_length=40)
     hostname: str = Field(default="", max_length=120)
@@ -663,20 +803,20 @@ class RegisterIn(BaseModel):
     password: str = Field(default="", max_length=128)
     local_ip: str = Field(default="", max_length=64)
     os_user: str = Field(default="", max_length=120)
-    kind: str = Field(default="", max_length=16)
+    kind: str = Field(default="", pattern=KIND_PATTERN)
     ram: str = Field(default="", max_length=32)
     disk: str = Field(default="", max_length=32)
 
 
 class HeartbeatIn(BaseModel):
-    id: str = Field(min_length=3, max_length=40)
+    id: str = Field(pattern=RD_ID_PATTERN)
     secret: str = Field(min_length=10, max_length=128)
     version: str = Field(default="", max_length=40)
     hostname: str = Field(default="", max_length=120)
     password: str = Field(default="", max_length=128)
     local_ip: str = Field(default="", max_length=64)
     os_user: str = Field(default="", max_length=120)
-    kind: str = Field(default="", max_length=16)
+    kind: str = Field(default="", pattern=KIND_PATTERN)
     os: str = Field(default="", max_length=120)
     ram: str = Field(default="", max_length=32)
     disk: str = Field(default="", max_length=32)
@@ -687,31 +827,41 @@ class HeartbeatIn(BaseModel):
 def client_register(body: RegisterIn, request: Request, x_enroll_token: str = Header(default="")):
     now = time.time()
     ip = client_ip(request)
+    if too_many_fails(f"regbad|{ip}", 10):
+        raise HTTPException(429, "Too many attempts, try again later")
     secret = secrets.token_urlsafe(32)
+    name = _clean(body.name) or body.id
     with db() as c:
         t = tenant_by_enroll_token(c, x_enroll_token)
         if not t:
+            note_fail(f"regbad|{ip}")
             raise HTTPException(401, "Bad enrollment token")
+        # One address may enrol a limited number of computers per hour, so a copied
+        # enrollment token cannot be used to flood or keep overwriting the list.
+        if rl_hit(f"reg|{ip}", 60, 3600):
+            raise HTTPException(429, "Too many registrations from this address, try again later")
         tid = t["id"]
         existed = c.execute(
             "SELECT 1 FROM devices WHERE tenant_id=? AND rd_id=?", (tid, body.id)).fetchone()
+        # Registering an ID that is already listed refreshes its technical details and
+        # credentials, but never the name or phone a technician may have corrected.
         c.execute(
             """INSERT INTO devices (tenant_id, rd_id, name, phone, hostname, os, app_version, pw_enc,
                                     secret_hash, last_ip, local_ip, os_user, kind, ram, disk,
                                     created, last_seen)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(tenant_id, rd_id) DO UPDATE SET name=excluded.name, phone=excluded.phone,
+               ON CONFLICT(tenant_id, rd_id) DO UPDATE SET
                  hostname=excluded.hostname, os=excluded.os, app_version=excluded.app_version,
                  pw_enc=excluded.pw_enc, secret_hash=excluded.secret_hash,
                  last_ip=excluded.last_ip, local_ip=excluded.local_ip, os_user=excluded.os_user,
                  kind=excluded.kind, ram=excluded.ram, disk=excluded.disk,
                  last_seen=excluded.last_seen""",
-            (tid, body.id, body.name.strip(), body.phone.strip(), body.hostname, body.os,
-             body.version, enc(body.password), sha256(secret), ip, body.local_ip,
-             body.os_user, body.kind, body.ram, body.disk, now, now),
+            (tid, body.id, name, _clean(body.phone), _clean(body.hostname), _clean(body.os),
+             _clean(body.version), enc(body.password), sha256(secret), ip, _clean(body.local_ip),
+             _clean(body.os_user), body.kind, _clean(body.ram), _clean(body.disk), now, now),
         )
     audit("client", "re-register" if existed else "register", body.id,
-          f"{body.name} from {ip}", tenant_id=tid)
+          f"{name} from {ip}", tenant_id=tid)
     return {"secret": secret}
 
 
@@ -724,37 +874,35 @@ def client_heartbeat(body: HeartbeatIn, request: Request):
         tid = r["tenant_id"]
         lookup = r["rd_id"]
         fields = {"last_seen": time.time(), "last_ip": client_ip(request)}
-        if body.version:
-            fields["app_version"] = body.version
-        if body.hostname:
-            fields["hostname"] = body.hostname
-        if body.local_ip:
-            fields["local_ip"] = body.local_ip
-        if body.os_user:
-            fields["os_user"] = body.os_user
+        for col, val in (("app_version", body.version), ("hostname", body.hostname),
+                         ("local_ip", body.local_ip), ("os_user", body.os_user),
+                         ("os", body.os), ("ram", body.ram), ("disk", body.disk)):
+            if _clean(val):
+                fields[col] = _clean(val)
         if body.kind:
             fields["kind"] = body.kind
-        if body.os:
-            fields["os"] = body.os
-        if body.ram:
-            fields["ram"] = body.ram
-        if body.disk:
-            fields["disk"] = body.disk
-        if body.password:
+        pw_changed = bool(body.password) and dec(r["pw_enc"]) != body.password
+        if pw_changed:
             fields["pw_enc"] = enc(body.password)
-        id_changed = bool(body.id and body.id != lookup)
+        id_changed = body.id != lookup
         if id_changed:
+            # A computer may move to a new ID only if nobody else is listed under it;
+            # it can never replace another computer's entry. On a clash it is told to
+            # register again under its own ID (401), which leaves the other entry alone.
             if c.execute("SELECT 1 FROM devices WHERE tenant_id=? AND rd_id=?",
                          (tid, body.id)).fetchone():
-                c.execute("DELETE FROM devices WHERE tenant_id=? AND rd_id=?", (tid, body.id))
+                raise HTTPException(401, "Unknown device")
             fields["rd_id"] = body.id
+            for table in ("sessions", "requests"):
+                c.execute(f"UPDATE {table} SET rd_id=? WHERE tenant_id=? AND rd_id=?",
+                          (body.id, tid, lookup))
         sets = ", ".join(f"{k}=?" for k in fields)
         c.execute(f"UPDATE devices SET {sets} WHERE tenant_id=? AND rd_id=?",
                   (*fields.values(), tid, lookup))
     if id_changed:
         audit("client", "id-changed", body.id, f"was {lookup}", tenant_id=tid)
-    if body.password:
-        audit("client", "password-updated", body.id or lookup, tenant_id=tid)
+    if pw_changed:
+        audit("client", "password-updated", body.id, tenant_id=tid)
     return {"ok": True}
 
 
@@ -769,9 +917,14 @@ class LoginIn(BaseModel):
 
 @app.post("/api/login")
 def login(body: LoginIn, request: Request, response: Response):
-    slug = (body.tenant or DEFAULT_SLUG).strip().lower()
-    key = f"{client_ip(request)}|{slug}|{body.username.lower()}"
-    if too_many_fails(key):
+    slug = (body.tenant or DEFAULT_SLUG).strip().lower()[:40]
+    username = body.username.strip()[:80]
+    ip = client_ip(request)
+    # Two limits: per address+account (stops one attacker quickly) and per account
+    # from any address (stops a guess spread over many addresses).
+    key = f"login|{ip}|{slug}|{username.lower()}"
+    acct_key = f"login-acct|{slug}|{username.lower()}"
+    if too_many_fails(key) or too_many_fails(acct_key, 30):
         raise HTTPException(429, "Too many attempts, try again in 15 minutes")
     with db() as c:
         t = tenant_by_slug(c, slug)
@@ -779,9 +932,10 @@ def login(body: LoginIn, request: Request, response: Response):
         if t and t["active"]:
             u = c.execute(
                 "SELECT * FROM users WHERE tenant_id=? AND username=? AND active=1",
-                (t["id"], body.username.strip())).fetchone()
-    if not u or not check_pw(body.password, u["pw_hash"]):
-        note_fail(key)
+                (t["id"], username)).fetchone()
+    password = body.password[:256]
+    if not check_pw(password, u["pw_hash"] if u else _DUMMY_PW_HASH) or not u:
+        note_fail(key, acct_key)
         raise HTTPException(401, "Wrong username or password")
     set_trust = False
     if u["totp_secret"]:
@@ -790,12 +944,16 @@ def login(body: LoginIn, request: Request, response: Response):
         if not trusted:
             if not body.code:
                 return JSONResponse({"need_code": True}, status_code=401)
-            if not pyotp.TOTP(u["totp_secret"]).verify(body.code.strip(), valid_window=1):
-                note_fail(key)
+            if not verify_totp(totp_plain(u["totp_secret"]), body.code, u["id"]):
+                note_fail(key, acct_key)
                 raise HTTPException(401, "Wrong 2FA code")
             set_trust = body.remember
         else:
             set_trust = True  # refresh the 30-day window on each trusted sign-in
+    if pw_needs_rehash(u["pw_hash"]):
+        new_hash = hash_pw(password)
+        with db() as c:
+            c.execute("UPDATE users SET pw_hash=? WHERE id=?", (new_hash, u["id"]))
     response.set_cookie(
         "exs_session", sign_session(u["id"], u["session_gen"]), httponly=True,
         secure=COOKIE_SECURE, samesite="strict", max_age=SESSION_HOURS * 3600,
@@ -810,7 +968,19 @@ def login(body: LoginIn, request: Request, response: Response):
 
 
 @app.post("/api/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response):
+    # The cookie is deleted in the browser and also refused by the server from now
+    # on, so a copy of it (another tab, a stolen cookie) stops working immediately.
+    tok = request.cookies.get("exs_session", "")
+    if read_session(tok):
+        try:
+            exp = int(tok.split(".")[2])
+            with db() as c:
+                c.execute("INSERT OR IGNORE INTO revoked_sessions (sig, exp) VALUES (?,?)",
+                          (tok.rsplit(".", 1)[-1], exp))
+                c.execute("DELETE FROM revoked_sessions WHERE exp < ?", (int(time.time()),))
+        except (ValueError, IndexError):
+            pass
     response.delete_cookie("exs_session")
     return {"ok": True}
 
@@ -820,6 +990,9 @@ def me(u=Depends(current_user)):
     return {"username": u["username"], "full_name": u["full_name"], "role": u["role"],
             "superadmin": bool(u["superadmin"]), "tenant": u["tenant_slug"],
             "tenant_name": u["tenant_name"], "totp": bool(u["totp_secret"]),
+            "require_2fa": bool(u["require_2fa"]),
+            "must_setup_2fa": bool(u["require_2fa"] and not u["totp_secret"]),
+            "trust_days": TRUST_DAYS,
             "panel_version": PANEL_VERSION}
 
 
@@ -888,13 +1061,13 @@ def list_devices(u=Depends(current_user)):
     with db() as c:
         reap_stale_sessions(c, tid)
         t = tenant_by_id(c, tid)
-        latest = latest_app_version(t)
         rows = c.execute(
             f"SELECT d.*, cu.name AS customer_name FROM devices d "
             f"LEFT JOIN customers cu ON cu.id = d.customer_id AND cu.tenant_id = d.tenant_id "
             f"WHERE d.tenant_id=? {where} ORDER BY d.name COLLATE NOCASE", (tid,)).fetchall()
         opens = {s["rd_id"]: s["technician"] for s in c.execute(
             "SELECT rd_id, technician FROM sessions WHERE tenant_id=? AND ended IS NULL", (tid,))}
+    latest = latest_app_version(t)
     out = []
     for r in rows:
         d = device_view(r)
@@ -922,7 +1095,7 @@ def get_visible_device(c, tid: int, rd_id: str, u: sqlite3.Row) -> sqlite3.Row:
 
 
 class DeviceCreate(BaseModel):
-    id: str = Field(min_length=3, max_length=40)
+    id: str = Field(pattern=RD_ID_PATTERN)
     name: str = Field(min_length=1, max_length=120)
     phone: str = Field(default="", max_length=40)
     password: str = Field(default="", max_length=128)
@@ -932,7 +1105,7 @@ class DeviceCreate(BaseModel):
 @app.post("/api/devices")
 def device_create(body: DeviceCreate, u=Depends(manager_user)):
     tid = u["tenant_id"]
-    rid = body.id.strip()
+    rid = body.id
     now = time.time()
     with db() as c:
         if c.execute("SELECT 1 FROM devices WHERE tenant_id=? AND rd_id=?", (tid, rid)).fetchone():
@@ -962,6 +1135,11 @@ def device_connect(rd_id: str, u=Depends(current_user)):
 @app.post("/api/devices/{rd_id}/reveal")
 def device_reveal(rd_id: str, u=Depends(current_user)):
     tid = u["tenant_id"]
+    # Showing a password is rare in normal work (Connect does not need it). A cap
+    # keeps a stolen or misused account from reading out the whole list quickly.
+    if rl_hit(f"reveal|{u['id']}", 15, 600):
+        audit(u["username"], "reveal-blocked", rd_id, "too many passwords shown", tenant_id=tid)
+        raise HTTPException(429, "Too many passwords shown in a short time. Try again in a few minutes.")
     with db() as c:
         r = get_visible_device(c, tid, rd_id, u)
     audit(u["username"], "reveal-password", rd_id, r["name"], tenant_id=tid)
@@ -981,12 +1159,14 @@ class DeviceEdit(BaseModel):
 def device_edit(rd_id: str, body: DeviceEdit, u=Depends(current_user)):
     tid = u["tenant_id"]
     with db() as c:
-        get_visible_device(c, tid, rd_id, u)
+        dev = get_visible_device(c, tid, rd_id, u)
         fields = {}
         for k in ("name", "phone", "notes"):
             v = getattr(body, k)
             if v is not None:
                 fields[k] = v.strip()
+        if "name" in fields and not fields["name"]:
+            raise HTTPException(400, "The name cannot be empty")
         if body.hidden is not None:
             if u["role"] not in ("admin", "supervisor"):
                 raise HTTPException(403, "Only admins or supervisors can hide computers")
@@ -995,7 +1175,9 @@ def device_edit(rd_id: str, body: DeviceEdit, u=Depends(current_user)):
             if u["role"] != "admin":
                 raise HTTPException(403, "Only administrators can hide computers from supervisors")
             fields["hidden_sup"] = 1 if body.hidden_sup else 0
-        if body.customer_id is not None:
+        if body.customer_id is not None and (body.customer_id or None) != dev["customer_id"]:
+            if u["role"] not in ("admin", "supervisor"):
+                raise HTTPException(403, "Only admins or supervisors can assign a computer to a customer")
             cid = body.customer_id or None
             if cid is not None:
                 if not c.execute("SELECT 1 FROM customers WHERE id=? AND tenant_id=?",
@@ -1253,6 +1435,28 @@ def _month_key(ts: float) -> str:
     return time.strftime("%Y-%m", time.gmtime(ts))
 
 
+def _device_scope(c, tid: int, role: str):
+    """(visible device rows, predicate telling whether a session's computer counts).
+
+    Time logged on a computer the viewer may not see is left out. Time logged on a
+    computer that was later removed from the list still counts for admins and
+    supervisors, so deleting a computer never erases hours or charges already earned.
+    """
+    rows = c.execute(
+        "SELECT rd_id, name, customer_id, last_seen, hidden, hidden_sup FROM devices "
+        "WHERE tenant_id=?", (tid,)).fetchall()
+    visible = [r for r in rows if _can_see_device(r, role)]
+    seen = {r["rd_id"] for r in visible}
+    hidden = {r["rd_id"] for r in rows} - seen
+
+    def counts(rd_id: str) -> bool:
+        if rd_id in seen:
+            return True
+        return rd_id not in hidden and role != "tech"
+
+    return visible, counts
+
+
 @app.get("/api/dashboard")
 def dashboard(u=Depends(current_user)):
     tid = u["tenant_id"]
@@ -1267,9 +1471,7 @@ def dashboard(u=Depends(current_user)):
         for row in c.execute("SELECT id, name, rate FROM customers WHERE tenant_id=?", (tid,)):
             crates[row["id"]] = row["rate"] if row["rate"] is not None else rate_default
             cnames[row["id"]] = row["name"]
-        where = _visible_where(u["role"])
-        devrows = c.execute(
-            f"SELECT rd_id, name, last_seen FROM devices WHERE tenant_id=? {where}", (tid,)).fetchall()
+        devrows, counts = _device_scope(c, tid, u["role"])
         visible = {row["rd_id"] for row in devrows}
         devnames = {row["rd_id"]: row["name"] for row in devrows}
         online_now = sum(1 for row in devrows if now - row["last_seen"] < ONLINE_SECONDS)
@@ -1278,7 +1480,7 @@ def dashboard(u=Depends(current_user)):
             "SELECT COUNT(*) n FROM customers WHERE tenant_id=?", (tid,)).fetchone()["n"]
         done = [s for s in c.execute(
             "SELECT rd_id, customer_id, started, seconds, billable FROM sessions "
-            "WHERE tenant_id=? AND ended IS NOT NULL", (tid,)) if s["rd_id"] in visible]
+            "WHERE tenant_id=? AND ended IS NOT NULL", (tid,)) if counts(s["rd_id"])]
         open_now = sum(1 for s in c.execute(
             "SELECT rd_id FROM sessions WHERE tenant_id=? AND ended IS NULL", (tid,))
             if s["rd_id"] in visible)
@@ -1321,7 +1523,7 @@ def dashboard(u=Depends(current_user)):
     for cid, d in per_customer.items():
         hours = d["seconds"] / 3600
         row = {"customer_id": cid,
-               "name": cnames.get(cid, "Unassigned") if cid else "Unassigned",
+               "name": cnames.get(cid, "Deleted customer") if cid else "Unassigned",
                "hours": round(hours, 2), "sessions": d["sessions"]}
         if admin:
             row["charge"] = round(d.get("bsecs", 0) / 3600 * crates.get(cid, rate_default), 2)
@@ -1359,9 +1561,11 @@ def dashboard(u=Depends(current_user)):
 # --- full statistics (reports page) -----------------------------------------
 def _parse_ts(v, default: float) -> float:
     try:
-        return float(v)
+        ts = float(v)
     except (TypeError, ValueError):
         return default
+    # Keep it inside what the calendar functions accept (year 1970..2100).
+    return min(max(ts, 0.0), 4102444800.0) if ts == ts else default
 
 
 def _stats_rows(c, u, frm: float, to: float):
@@ -1373,17 +1577,14 @@ def _stats_rows(c, u, frm: float, to: float):
     for row in c.execute("SELECT id, name, rate FROM customers WHERE tenant_id=?", (tid,)):
         crates[row["id"]] = row["rate"] if row["rate"] is not None else rate_default
         cnames[row["id"]] = row["name"]
-    where = _visible_where(u["role"])
-    devrows = c.execute(
-        f"SELECT rd_id, name, customer_id FROM devices WHERE tenant_id=? {where}", (tid,)).fetchall()
-    visible = {r["rd_id"] for r in devrows}
+    devrows, counts = _device_scope(c, tid, u["role"])
     devnames = {r["rd_id"]: r["name"] for r in devrows}
     devcust = {r["rd_id"]: r["customer_id"] for r in devrows}
     rows = c.execute(
         "SELECT rd_id, customer_id, started, seconds, billable, technician FROM sessions "
         "WHERE tenant_id=? AND ended IS NOT NULL AND started>=? AND started<?",
         (tid, frm, to)).fetchall()
-    rows = [r for r in rows if r["rd_id"] in visible]
+    rows = [r for r in rows if counts(r["rd_id"])]
     return rows, crates, cnames, devnames, devcust, rate_default, tenant_currency(t)
 
 
@@ -1439,7 +1640,7 @@ def stats(request: Request, u=Depends(manager_user)):
 
     customers_out = rowset(per_customer,
                            lambda cid: {"customer_id": cid,
-                                        "name": cnames.get(cid, "Unassigned") if cid else "Unassigned"})
+                                        "name": cnames.get(cid, "Deleted customer") if cid else "Unassigned"})
     computers_out = rowset(per_computer,
                            lambda rid: {"rd_id": rid, "name": devnames.get(rid, rid),
                                         "customer_name": cnames.get(devcust.get(rid)) if devcust.get(rid) else None})
@@ -1505,7 +1706,7 @@ def stats_csv(request: Request, u=Depends(manager_user)):
         cid = r["customer_id"]
         tm = time.gmtime(r["started"])
         line = [time.strftime("%Y-%m-%d", tm), time.strftime("%H:%M", tm),
-                _csv_safe(cnames.get(cid, "Unassigned") if cid else "Unassigned"),
+                _csv_safe(cnames.get(cid, "Deleted customer") if cid else "Unassigned"),
                 _csv_safe(devnames.get(r["rd_id"], r["rd_id"])), _csv_safe(r["rd_id"]),
                 _csv_safe(r["technician"] or ""),
                 round(secs / 60), round(secs / 3600, 2), ("yes" if r["billable"] else "no")]
@@ -1531,8 +1732,9 @@ def sessions_list(limit: int = 120, u=Depends(manager_user)):
             "SELECT s.*, d.name AS dev_name, cu.name AS customer_name FROM sessions s "
             "LEFT JOIN devices d ON d.rd_id = s.rd_id AND d.tenant_id = s.tenant_id "
             "LEFT JOIN customers cu ON cu.id = s.customer_id AND cu.tenant_id = s.tenant_id "
-            "WHERE s.tenant_id=? AND s.ended IS NOT NULL ORDER BY s.started DESC LIMIT ?",
-            (tid, max(1, min(limit, 500)))).fetchall()
+            "WHERE s.tenant_id=? AND s.ended IS NOT NULL "
+            "AND (? OR COALESCE(d.hidden_sup, 0)=0) ORDER BY s.started DESC LIMIT ?",
+            (tid, 1 if u["role"] == "admin" else 0, max(1, min(limit, 500)))).fetchall()
     admin = u["role"] == "admin"
     out = []
     for r in rows:
@@ -1561,8 +1763,11 @@ def session_edit(sid: int, body: SessionEdit, u=Depends(manager_user)):
         fields["billable"] = 1 if body.billable else 0
     if fields:
         with db() as c:
-            if not c.execute("SELECT 1 FROM sessions WHERE id=? AND tenant_id=?",
-                             (sid, tid)).fetchone():
+            if not c.execute(
+                    "SELECT 1 FROM sessions s LEFT JOIN devices d "
+                    "ON d.rd_id = s.rd_id AND d.tenant_id = s.tenant_id "
+                    "WHERE s.id=? AND s.tenant_id=? AND (? OR COALESCE(d.hidden_sup, 0)=0)",
+                    (sid, tid, 1 if u["role"] == "admin" else 0)).fetchone():
                 raise HTTPException(404, "Unknown session")
             sets = ", ".join(f"{k}=?" for k in fields)
             c.execute(f"UPDATE sessions SET {sets} WHERE id=? AND tenant_id=?",
@@ -1576,13 +1781,20 @@ def audit_log(limit: int = 200, u=Depends(manager_user)):
     with db() as c:
         rows = c.execute(
             "SELECT ts, actor, action, rd_id, detail FROM audit WHERE tenant_id=? "
-            "ORDER BY id DESC LIMIT ?", (tid, min(max(limit, 1), 1000))).fetchall()
+            "AND (? OR rd_id='' OR rd_id NOT IN "
+            "(SELECT rd_id FROM devices WHERE tenant_id=? AND hidden_sup=1)) "
+            "ORDER BY id DESC LIMIT ?",
+            (tid, 1 if u["role"] == "admin" else 0, tid, min(max(limit, 1), 1000))).fetchall()
     return [dict(r) for r in rows]
 
 
 # --- users (admin / supervisor) ---------------------------------------------
+# Sign-in names: letters (any alphabet), digits and . _ @ - only.
+USERNAME_PATTERN = r"^[\w.@-]{2,40}$"
+
+
 class UserIn(BaseModel):
-    username: str = Field(min_length=2, max_length=40)
+    username: str = Field(pattern=USERNAME_PATTERN)
     full_name: str = Field(default="", max_length=80)
     password: str = Field(min_length=10, max_length=128)
     role: str = Field(default="tech", pattern="^(admin|supervisor|tech)$")
@@ -1628,8 +1840,12 @@ class UserPatch(BaseModel):
 def users_edit(uid: int, body: UserPatch, u=Depends(manager_user)):
     tid = u["tenant_id"]
     with db() as c:
-        target = c.execute("SELECT role, superadmin FROM users WHERE id=? AND tenant_id=?",
-                           (uid, tid)).fetchone()
+        target = c.execute(
+            "SELECT role, superadmin, active FROM users WHERE id=? AND tenant_id=?",
+            (uid, tid)).fetchone()
+        other_admins = c.execute(
+            "SELECT COUNT(*) FROM users WHERE tenant_id=? AND role='admin' AND active=1 AND id!=?",
+            (tid, uid)).fetchone()[0]
     if not target:
         raise HTTPException(404, "Unknown user")
     if u["role"] != "admin":
@@ -1637,6 +1853,18 @@ def users_edit(uid: int, body: UserPatch, u=Depends(manager_user)):
             raise HTTPException(403, "Supervisors can only manage technicians")
         if body.role and body.role != "tech":
             raise HTTPException(403, "Supervisors cannot change roles")
+    # The platform owner's account can only be changed by a platform owner: otherwise
+    # another administrator could reset its password or two-factor and take it over.
+    if target["superadmin"] and not u["superadmin"]:
+        raise HTTPException(403, "Only the platform owner can change this account")
+    if target["superadmin"] and body.role and body.role != "admin":
+        raise HTTPException(400, "The platform owner must stay an administrator")
+    if uid == u["id"] and body.role and body.role != u["role"]:
+        raise HTTPException(400, "You cannot change your own role")
+    loses_admin = target["role"] == "admin" and target["active"] and (
+        (body.role and body.role != "admin") or body.active is False)
+    if loses_admin and other_admins == 0:
+        raise HTTPException(400, "This is the only administrator: add another one first")
     fields: dict = {}
     if body.full_name is not None:
         fields["full_name"] = body.full_name.strip()
@@ -1656,7 +1884,10 @@ def users_edit(uid: int, body: UserPatch, u=Depends(manager_user)):
         return {"ok": True}
     with db() as c:
         sets = ", ".join(f"{k}=?" for k in fields)
-        c.execute(f"UPDATE users SET {sets}, session_gen=session_gen+1 WHERE id=? AND tenant_id=?",
+        # Anything that changes what the account may do signs it out everywhere;
+        # a display-name change alone does not.
+        bump = ", session_gen=session_gen+1" if set(fields) - {"full_name"} else ""
+        c.execute(f"UPDATE users SET {sets}{bump} WHERE id=? AND tenant_id=?",
                   (*fields.values(), uid, tid))
     audit(u["username"], "user-edit", detail=f"user {uid}: {', '.join(fields)}", tenant_id=tid)
     return {"ok": True}
@@ -1670,8 +1901,14 @@ class PwChange(BaseModel):
 
 @app.post("/api/me/password")
 def me_password(body: PwChange, response: Response, u=Depends(current_user)):
-    if not check_pw(body.current, u["pw_hash"]):
+    key = f"pwchange|{u['id']}"
+    if too_many_fails(key):
+        raise HTTPException(429, "Too many attempts, try again in 15 minutes")
+    if not check_pw(body.current[:256], u["pw_hash"]):
+        note_fail(key)
         raise HTTPException(400, "Current password is wrong")
+    if body.new == body.current:
+        raise HTTPException(400, "The new password must be different")
     with db() as c:
         c.execute("UPDATE users SET pw_hash=?, session_gen=session_gen+1 WHERE id=?",
                   (hash_pw(body.new), u["id"]))
@@ -1685,8 +1922,23 @@ def me_password(body: PwChange, response: Response, u=Depends(current_user)):
 _pending_totp: dict = {}
 
 
+class TwoFaStart(BaseModel):
+    password: str = Field(max_length=256)
+
+
 @app.post("/api/me/2fa/start")
-def me_2fa_start(u=Depends(current_user)):
+def me_2fa_start(body: TwoFaStart, u=Depends(current_user)):
+    # Needs the password again, so a session left open on a shared computer is not
+    # enough to bind the account to someone else's phone; and an existing setup can
+    # only be replaced after an administrator resets it.
+    if u["totp_secret"]:
+        raise HTTPException(400, "Two-factor is already on. Ask an administrator to reset it first.")
+    key = f"2fastart|{u['id']}"
+    if too_many_fails(key):
+        raise HTTPException(429, "Too many attempts, try again in 15 minutes")
+    if not check_pw(body.password, u["pw_hash"]):
+        note_fail(key)
+        raise HTTPException(400, "Password is wrong")
     secret = pyotp.random_base32()
     _pending_totp[u["id"]] = secret
     label = f"{u['username']}@{u['tenant_slug']}"
@@ -1702,12 +1954,26 @@ class CodeIn(BaseModel):
 @app.post("/api/me/2fa/confirm")
 def me_2fa_confirm(body: CodeIn, u=Depends(current_user)):
     secret = _pending_totp.get(u["id"])
-    if not secret or not pyotp.TOTP(secret).verify(body.code.strip(), valid_window=1):
+    if u["totp_secret"] or not secret or not verify_totp(secret, body.code):
         raise HTTPException(400, "Wrong code, try again")
     with db() as c:
-        c.execute("UPDATE users SET totp_secret=? WHERE id=?", (secret, u["id"]))
+        c.execute("UPDATE users SET totp_secret=? WHERE id=?", (enc(secret), u["id"]))
     _pending_totp.pop(u["id"], None)
     audit(u["username"], "2fa-enabled", tenant_id=u["tenant_id"])
+    return {"ok": True}
+
+
+class SecurityIn(BaseModel):
+    require_2fa: bool
+
+
+@app.put("/api/security")
+def security_save(body: SecurityIn, u=Depends(admin_user)):
+    """Workspace rule: everyone must set up two-factor before using the console."""
+    tid = u["tenant_id"]
+    with db() as c:
+        c.execute("UPDATE tenants SET require_2fa=? WHERE id=?", (1 if body.require_2fa else 0, tid))
+    audit(u["username"], "security-edit", detail=f"require_2fa={body.require_2fa}", tenant_id=tid)
     return {"ok": True}
 
 
@@ -1771,7 +2037,7 @@ def get_app(platform: str):
 def get_app_tenant(slug: str, platform: str):
     with db() as c:
         t = tenant_by_slug(c, slug.strip().lower())
-    if not t:
+    if not t or not t["active"]:
         raise HTTPException(404, "Unknown workspace")
     links = tenant_downloads(t)
     if platform not in links or not links[platform]:
@@ -1784,8 +2050,11 @@ _APP_VER_CACHE = {"ts": 0.0, "ver": ""}
 
 def _github_latest() -> str:
     now = time.time()
-    if now - _APP_VER_CACHE["ts"] < 3600 and _APP_VER_CACHE["ver"]:
+    if now - _APP_VER_CACHE["ts"] < 3600:
         return _APP_VER_CACHE["ver"]
+    # Stamp first: while GitHub is slow or down, other requests keep the last known
+    # value for 10 minutes instead of each waiting on their own lookup.
+    _APP_VER_CACHE["ts"] = now - 3000
     try:
         import urllib.request
         req = urllib.request.Request(
@@ -1813,11 +2082,11 @@ def latest_app_version(t: Optional[sqlite3.Row]) -> str:
 @app.api_route("/api/appversion", methods=["GET", "POST"])
 def app_version(tenant: str = "", x_enroll_token: str = Header(default="")):
     with db() as c:
-        t = _resolve_tenant_for_public(c, tenant, x_enroll_token)
-        if not t:
-            raise HTTPException(404, "Unknown workspace")
-        links = tenant_downloads(t)
-        ver = latest_app_version(t)
+        t = _resolve_tenant_for_public(c, tenant[:40], x_enroll_token[:128])
+    if not t or not t["active"]:
+        raise HTTPException(404, "Unknown workspace")
+    links = tenant_downloads(t)
+    ver = latest_app_version(t)
     return {
         "version": ver,
         "windows_quick": links.get("quick", ""),
@@ -1858,6 +2127,7 @@ def _public_tenant(t: sqlite3.Row) -> dict:
         "downloads": tenant_downloads(t),
         "app_uri": t["app_uri"],
         "panel_version": PANEL_VERSION,
+        "trust_days": TRUST_DAYS,
         "is_default": t["slug"] == DEFAULT_SLUG,
     }
 
@@ -1900,7 +2170,6 @@ def _tenant_admin_view(c, t: sqlite3.Row) -> dict:
         "has_logo": bool(t["logo"]), "logo_url": f"/t/{t['slug']}/logo.png" if t["logo"] else "",
         "download_exsupport": t["download_exsupport"], "download_quick": t["download_quick"],
         "download_android": t["download_android"], "app_version": t["app_version"],
-        "enroll_token": t["enroll_token"],
         "devices": counts["devices"], "users": counts["users"], "customers": counts["customers"],
     }
 
@@ -1915,7 +2184,7 @@ def tenants_list(u=Depends(super_user)):
 class TenantCreate(BaseModel):
     slug: str = Field(min_length=3, max_length=40)
     name: str = Field(min_length=1, max_length=160)
-    admin_username: str = Field(min_length=2, max_length=40)
+    admin_username: str = Field(pattern=USERNAME_PATTERN)
     admin_password: str = Field(min_length=10, max_length=128)
     phone: str = Field(default="", max_length=60)
     email: str = Field(default="", max_length=160)
@@ -2045,6 +2314,7 @@ def tenant_logo_clear(tid: int, u=Depends(super_user)):
         if not tenant_by_id(c, tid):
             raise HTTPException(404, "Unknown workspace")
         c.execute("UPDATE tenants SET logo=NULL, logo_mime='' WHERE id=?", (tid,))
+    audit(u["username"], "tenant-logo-removed", tenant_id=tid)
     return {"ok": True}
 
 
@@ -2066,7 +2336,8 @@ def tenant_build_config(tid: int, request: Request, u=Depends(super_user)):
         t = tenant_by_id(c, tid)
         if not t:
             raise HTTPException(404, "Unknown workspace")
-    base = str(request.base_url).rstrip("/")
+    domain = os.environ.get("PANEL_DOMAIN", "").strip()
+    base = f"https://{domain}" if domain else str(request.base_url).rstrip("/")
     return {
         "slug": t["slug"],
         "name": t["name"],
@@ -2086,7 +2357,7 @@ def tenant_build_config(tid: int, request: Request, u=Depends(super_user)):
 
 
 class TenantAdminIn(BaseModel):
-    username: str = Field(min_length=2, max_length=40)
+    username: str = Field(pattern=USERNAME_PATTERN)
     password: str = Field(min_length=10, max_length=128)
     full_name: str = Field(default="Administrator", max_length=80)
 
@@ -2151,7 +2422,7 @@ _EXUP = {"last_ok": 0.0, "last_err": "", "latest": "", "update": False}
 
 
 def exupdates_enabled() -> bool:
-    return bool(EXUPDATES_URL)
+    return EXUPDATES_URL.startswith(("https://", "http://localhost", "http://127.0.0.1"))
 
 
 def _exupdates_post(path: str, payload: dict) -> dict:
@@ -2239,7 +2510,7 @@ def _spa() -> Response:
         with open(os.path.join(STATIC_DIR, "index.html"), encoding="utf-8") as f:
             page = f.read()
     except OSError:
-        raise HTTPException(500, "UI not available")
+        raise HTTPException(500, "UI not available") from None
     page = page.replace("<script>", f'<script nonce="{nonce}">', 1)
     return Response(page, media_type="text/html; charset=utf-8",
                     headers={"Cache-Control": "no-store",
@@ -2256,12 +2527,25 @@ def tenant_page(slug: str):
     return _spa()
 
 
+# Largest request body accepted: the logo upload is the only big one. Sign-in and
+# the endpoints the apps call take a few hundred bytes, so they get a small cap.
+MAX_BODY = 6 * 1024 * 1024
+MAX_BODY_PUBLIC = 64 * 1024
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    path = request.url.path
+    length = request.headers.get("content-length", "")
+    limit = MAX_BODY_PUBLIC if path.startswith(("/api/client/", "/api/login")) else MAX_BODY
+    if length.isdigit() and int(length) > limit:
+        return JSONResponse({"detail": "Request too large"}, status_code=413)
     resp = await call_next(request)
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    resp.headers["X-Permitted-Cross-Domain-Policies"] = "none"
     # Endpoints that set their own CSP (the SPA page, the logo) keep it.
     resp.headers.setdefault("Content-Security-Policy", CSP)
     resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
