@@ -309,6 +309,7 @@ def init_db() -> None:
         _add_col(c, "users", "superadmin", "INTEGER NOT NULL DEFAULT 0")
         _add_col(c, "tenants", "app_version", "TEXT NOT NULL DEFAULT ''")
         _add_col(c, "tenants", "require_2fa", "INTEGER NOT NULL DEFAULT 0")
+        _add_col(c, "devices", "approval", "TEXT NOT NULL DEFAULT ''")
 
         # Two-factor secrets written by older versions were plain text: encrypt them.
         for row in c.execute("SELECT id, totp_secret FROM users WHERE totp_secret != ''").fetchall():
@@ -753,6 +754,7 @@ def device_view(r: sqlite3.Row) -> dict:
         "local_ip": r["local_ip"],
         "os_user": r["os_user"],
         "kind": r["kind"],
+        "approval": r["approval"],
         "hidden": bool(r["hidden"]),
         "hidden_sup": bool(r["hidden_sup"]),
         "ram": r["ram"],
@@ -793,6 +795,11 @@ def _clean(s: str) -> str:
     return "".join(ch for ch in s if ch.isprintable()).strip()
 
 
+# What the app (1.6.0+) reports about connecting: "ask" = the customer must press
+# Accept each time, "auto" = technicians get straight in. Empty = older app.
+APPROVAL_PATTERN = r"^(ask|auto)?$"
+
+
 class RegisterIn(BaseModel):
     id: str = Field(pattern=RD_ID_PATTERN)
     name: str = Field(min_length=1, max_length=120)
@@ -806,6 +813,7 @@ class RegisterIn(BaseModel):
     kind: str = Field(default="", pattern=KIND_PATTERN)
     ram: str = Field(default="", max_length=32)
     disk: str = Field(default="", max_length=32)
+    approval: str = Field(default="", pattern=APPROVAL_PATTERN)
 
 
 class HeartbeatIn(BaseModel):
@@ -821,6 +829,7 @@ class HeartbeatIn(BaseModel):
     ram: str = Field(default="", max_length=32)
     disk: str = Field(default="", max_length=32)
     old_id: str = Field(default="", max_length=40)
+    approval: str = Field(default="", pattern=APPROVAL_PATTERN)
 
 
 @app.post("/api/client/register")
@@ -848,17 +857,18 @@ def client_register(body: RegisterIn, request: Request, x_enroll_token: str = He
         c.execute(
             """INSERT INTO devices (tenant_id, rd_id, name, phone, hostname, os, app_version, pw_enc,
                                     secret_hash, last_ip, local_ip, os_user, kind, ram, disk,
-                                    created, last_seen)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                    approval, created, last_seen)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(tenant_id, rd_id) DO UPDATE SET
                  hostname=excluded.hostname, os=excluded.os, app_version=excluded.app_version,
                  pw_enc=excluded.pw_enc, secret_hash=excluded.secret_hash,
                  last_ip=excluded.last_ip, local_ip=excluded.local_ip, os_user=excluded.os_user,
                  kind=excluded.kind, ram=excluded.ram, disk=excluded.disk,
-                 last_seen=excluded.last_seen""",
+                 approval=excluded.approval, last_seen=excluded.last_seen""",
             (tid, body.id, name, _clean(body.phone), _clean(body.hostname), _clean(body.os),
              _clean(body.version), enc(body.password), sha256(secret), ip, _clean(body.local_ip),
-             _clean(body.os_user), body.kind, _clean(body.ram), _clean(body.disk), now, now),
+             _clean(body.os_user), body.kind, _clean(body.ram), _clean(body.disk),
+             body.approval, now, now),
         )
     audit("client", "re-register" if existed else "register", body.id,
           f"{name} from {ip}", tenant_id=tid)
@@ -881,6 +891,8 @@ def client_heartbeat(body: HeartbeatIn, request: Request):
                 fields[col] = _clean(val)
         if body.kind:
             fields["kind"] = body.kind
+        if body.approval:
+            fields["approval"] = body.approval
         pw_changed = bool(body.password) and dec(r["pw_enc"]) != body.password
         if pw_changed:
             fields["pw_enc"] = enc(body.password)

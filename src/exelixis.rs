@@ -14,8 +14,14 @@
 //! restarts and is visible to both the UI and the service:
 //!   exelixis-name, exelixis-phone   what the customer typed
 //!   exelixis-secret                 per-device secret issued by the panel
-//!   exelixis-pw                     the permanent password we generated
 //!   exelixis-id                     the ID last reported (to detect changes)
+//!   exelixis-auto-allow             "Y": technicians connect without asking,
+//!                                   "N": the customer approves each connection
+//!
+//! The hidden access password is never kept in readable form on the computer:
+//! RustDesk stores only its salted hash, and the panel gets the password once,
+//! at registration. Whenever the device has to register again, it makes a new
+//! password (see `register_with_new_password`).
 
 use hbb_common::{
     config::Config,
@@ -42,8 +48,13 @@ const HEARTBEAT_SECS: u64 = 60;
 pub const OPT_NAME: &str = "exelixis-name";
 pub const OPT_PHONE: &str = "exelixis-phone";
 pub const OPT_SECRET: &str = "exelixis-secret";
-pub const OPT_PW: &str = "exelixis-pw";
 pub const OPT_ID: &str = "exelixis-id";
+pub const OPT_AUTO_ALLOW: &str = "exelixis-auto-allow";
+/// Versions before 1.6.0 kept a readable copy of the access password here. It is
+/// deleted at start-up and never written again.
+const OPT_PW_LEGACY: &str = "exelixis-pw";
+const OPT_APPROVE_MODE: &str = "approve-mode";
+const LOCK_PASSWORD: &str = "disable-change-permanent-password";
 
 static SUPPORT_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -152,17 +163,15 @@ pub fn start_support() {
     start_heartbeat();
 }
 
-/// Stores the hidden permanent password and the computer name, then blocks any
-/// later change to the permanent password. The password MUST be set before the
-/// lock: `Config::set_permanent_password` refuses once the lock is in place.
+/// Prepares the customer build: removes the old readable password copy, stores the
+/// computer name, applies the customer's approval choice and blocks any change to
+/// the permanent password from the app's own screens.
 fn ensure_quick_registration() {
-    if !Config::has_permanent_password() {
-        let pw = random_password();
-        if Config::set_permanent_password(&pw) {
-            Config::set_option(OPT_PW.to_owned(), pw);
-        } else {
-            log::error!("exelixis: could not set the hidden access password");
-        }
+    forget_legacy_password();
+    // No access password on this computer (first run, or the config was reset):
+    // drop the panel secret so the next heartbeat registers with a fresh password.
+    if !Config::has_permanent_password() && !Config::get_option(OPT_SECRET).is_empty() {
+        Config::set_option(OPT_SECRET.to_owned(), String::new());
     }
     if Config::get_option(OPT_NAME).is_empty() {
         let name = hostname();
@@ -170,10 +179,88 @@ fn ensure_quick_registration() {
             Config::set_option(OPT_NAME.to_owned(), name);
         }
     }
-    hbb_common::config::BUILTIN_SETTINGS.write().unwrap().insert(
-        "disable-change-permanent-password".to_owned(),
-        "Y".to_owned(),
-    );
+    // First start of a version with approval: a computer that was already set up
+    // keeps working as before (no question); a new one asks the customer.
+    if Config::get_option(OPT_AUTO_ALLOW).is_empty() {
+        let v = if Config::get_option(OPT_SECRET).is_empty() { "N" } else { "Y" };
+        Config::set_option(OPT_AUTO_ALLOW.to_owned(), v.to_owned());
+    }
+    apply_approval_mode();
+    lock_password(true);
+}
+
+fn forget_legacy_password() {
+    if !Config::get_option(OPT_PW_LEGACY).is_empty() {
+        Config::set_option(OPT_PW_LEGACY.to_owned(), String::new());
+    }
+}
+
+fn lock_password(on: bool) {
+    let mut b = hbb_common::config::BUILTIN_SETTINGS.write().unwrap();
+    if on {
+        b.insert(LOCK_PASSWORD.to_owned(), "Y".to_owned());
+    } else {
+        b.remove(LOCK_PASSWORD);
+    }
+}
+
+/// Keeps RustDesk's approval mode in step with the customer's choice:
+/// "click" = every connection needs Accept on the customer's screen,
+/// "password" = a technician with the access password gets straight in.
+fn apply_approval_mode() {
+    let mode = if Config::get_option(OPT_AUTO_ALLOW) == "Y" {
+        "password"
+    } else {
+        "click"
+    };
+    if Config::get_option(OPT_APPROVE_MODE) != mode {
+        Config::set_option(OPT_APPROVE_MODE.to_owned(), mode.to_owned());
+    }
+}
+
+/// True when technicians may connect without the customer approving each time.
+pub fn auto_allow() -> bool {
+    if !is_quick_support() {
+        return false;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Config::get_option(OPT_AUTO_ALLOW) == "Y"
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::ipc::get_options()
+            .get(OPT_AUTO_ALLOW)
+            .map(|v| v == "Y")
+            .unwrap_or(false)
+    }
+}
+
+/// The customer's choice from the Accept window or the home screen. Called in
+/// the UI / connection-window process; the service owns the settings.
+pub fn set_auto_allow(on: bool) {
+    if !is_quick_support() {
+        return;
+    }
+    let (allow, mode) = if on { ("Y", "password") } else { ("N", "click") };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Config::set_option(OPT_AUTO_ALLOW.to_owned(), allow.to_owned());
+        Config::set_option(OPT_APPROVE_MODE.to_owned(), mode.to_owned());
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        // Always start from the service's current settings: sending a partial
+        // list would erase the rest.
+        let mut options = crate::ipc::get_options();
+        options.insert(OPT_AUTO_ALLOW.to_owned(), allow.to_owned());
+        options.insert(OPT_APPROVE_MODE.to_owned(), mode.to_owned());
+        options.remove(OPT_PW_LEGACY);
+        if let Err(e) = crate::ipc::set_options(options) {
+            log::error!("exelixis: saving the approval choice failed: {e}");
+        }
+    }
+    log::info!("exelixis: connect without asking = {}", on);
 }
 
 /// Name shown to people (window titles, texts). The internal app name has no
@@ -268,7 +355,8 @@ async fn check_update_blocking() -> ResultType<Option<(String, String)>> {
     let url = v
         .get(key)
         .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
+        // Only a secure link is ever opened, whatever the server answers.
+        .filter(|s| s.starts_with("https://") && !s.chars().any(|c| c.is_control() || c == ' '))
         .map(|s| s.to_owned())
         .unwrap_or_else(|| format!("{}{}", PANEL_URL, path));
     Ok(Some((latest.to_owned(), url)))
@@ -305,10 +393,10 @@ fn hardware() -> (String, String, String) {
 }
 
 fn random_password() -> String {
-    // Letters and digits only: safe in URLs and easy to read out on the phone.
+    // Letters and digits only (safe in links). 24 characters = about 143 bits.
     hbb_common::rand::thread_rng()
         .sample_iter(&Alphanumeric)
-        .take(14)
+        .take(24)
         .map(char::from)
         .collect()
 }
@@ -342,6 +430,7 @@ async fn register_remote(id: &str, name: &str, phone: &str, password: &str) -> R
         "local_ip": local_ip(),
         "os_user": os_user(),
         "kind": kind(),
+        "approval": if Config::get_option(OPT_AUTO_ALLOW) == "Y" { "auto" } else { "ask" },
     });
     let (status, text) = post("/api/client/register", body, true).await?;
     if status != 200 {
@@ -371,45 +460,26 @@ pub fn needs_registration() -> bool {
     false
 }
 
-/// Called when the customer presses OK in the name window.
+/// Called when the customer presses OK in the name window. Only the name and
+/// phone are saved here; the service registers with the panel on its next
+/// heartbeat and is the only place that ever handles the access password.
 /// Returns an empty string on success, otherwise a message to show.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn register(name: String, phone: String) -> String {
-    let name = name.trim().to_owned();
-    let phone = phone.trim().to_owned();
+    let name: String = name.trim().chars().take(120).collect();
+    let phone: String = phone.trim().chars().take(40).collect();
     if name.is_empty() {
         return "Please enter your name or company name.".to_owned();
     }
-    let password = random_password();
-    if !crate::ui_interface::set_permanent_password_with_result(password.clone()) {
-        return "Could not set the access password on this computer.".to_owned();
-    }
-    let id = crate::ipc::get_id();
-    match register_blocking(&id, &name, &phone, &password) {
-        Ok(secret) => {
-            let mut options = crate::ipc::get_options();
-            options.insert(OPT_NAME.to_owned(), name);
-            options.insert(OPT_PHONE.to_owned(), phone);
-            options.insert(OPT_PW.to_owned(), password);
-            options.insert(OPT_SECRET.to_owned(), secret);
-            options.insert(OPT_ID.to_owned(), id);
-            if let Err(e) = crate::ipc::set_options(options) {
-                log::error!("exelixis: saving registration failed: {e}");
-                return "Registered, but saving the settings failed. Please restart the app."
-                    .to_owned();
-            }
-            log::info!("exelixis: registered with support panel");
-            String::new()
-        }
+    let mut options = crate::ipc::get_options();
+    options.insert(OPT_NAME.to_owned(), name);
+    options.insert(OPT_PHONE.to_owned(), phone);
+    options.remove(OPT_PW_LEGACY);
+    match crate::ipc::set_options(options) {
+        Ok(()) => String::new(),
         Err(e) => {
-            log::error!("exelixis: registration failed: {e}");
-            // Keep name and password so the service can finish registering on its own later.
-            let mut options = crate::ipc::get_options();
-            options.insert(OPT_NAME.to_owned(), name);
-            options.insert(OPT_PHONE.to_owned(), phone);
-            options.insert(OPT_PW.to_owned(), password);
-            crate::ipc::set_options(options).ok();
-            "Could not reach the Exelixisnet support server right now. It will retry automatically - you can close this window.".to_owned()
+            log::error!("exelixis: saving registration failed: {e}");
+            "Saving the settings failed. Please restart the app.".to_owned()
         }
     }
 }
@@ -419,14 +489,19 @@ pub fn register(_name: String, _phone: String) -> String {
     "Not supported on this device".to_owned()
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn register_blocking(
-    id: &str,
-    name: &str,
-    phone: &str,
-    password: &str,
-) -> ResultType<String> {
-    register_remote(id, name, phone, password).await
+/// Makes a new hidden access password, stores it (RustDesk keeps only its salted
+/// hash) and hands it to the panel with the registration. The readable password
+/// lives only in this function's memory, so nothing on the computer can show it,
+/// and every registration replaces the previous password.
+async fn register_with_new_password(id: &str, name: &str, phone: &str) -> ResultType<String> {
+    let password = random_password();
+    lock_password(false);
+    let stored = Config::set_permanent_password(&password);
+    lock_password(true);
+    if !stored {
+        hbb_common::bail!("could not set the hidden access password");
+    }
+    register_remote(id, name, phone, &password).await
 }
 
 // ---------------------------------------------------------------------------
@@ -528,9 +603,10 @@ async fn report_session_blocking(event: &str, session_key: &str) -> ResultType<(
 
 #[tokio::main(flavor = "current_thread")]
 async fn heartbeat_once() -> ResultType<()> {
+    forget_legacy_password();
+    apply_approval_mode();
     let name = Config::get_option(OPT_NAME);
-    let password = Config::get_option(OPT_PW);
-    if name.is_empty() || password.is_empty() {
+    if name.is_empty() {
         return Ok(()); // customer has not filled in the name window yet
     }
     let id = Config::get_id();
@@ -553,6 +629,7 @@ async fn heartbeat_once() -> ResultType<()> {
             "local_ip": local_ip(),
             "os_user": os_user(),
             "kind": kind(),
+            "approval": if Config::get_option(OPT_AUTO_ALLOW) == "Y" { "auto" } else { "ask" },
         });
         if !last_id.is_empty() && last_id != id {
             body["old_id"] = json!(last_id);
@@ -575,7 +652,7 @@ async fn heartbeat_once() -> ResultType<()> {
 
     // Not registered yet (UI could not reach the panel) or the panel forgot us.
     let phone = Config::get_option(OPT_PHONE);
-    let new_secret = register_remote(&id, &name, &phone, &password).await?;
+    let new_secret = register_with_new_password(&id, &name, &phone).await?;
     Config::set_option(OPT_SECRET.to_owned(), new_secret);
     Config::set_option(OPT_ID.to_owned(), id);
     log::info!("exelixis: registered with support panel from the service");

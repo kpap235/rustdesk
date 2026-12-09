@@ -18,6 +18,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../common.dart';
 import '../../common/widgets/chat_page.dart';
+import '../../common/widgets/exelixis_approval.dart';
 import '../../models/file_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
@@ -1097,6 +1098,12 @@ class _CmControlPanel extends StatelessWidget {
               textColor: Colors.white,
               tooltip: 'accept_and_elevate_btn_tooltip'),
         ),
+        // Exelixisnet QuickSupport: "do not ask again" next to Accept.
+        if (showAccept)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(6, 0, 6, 4),
+            child: exelixisAlwaysAllowCheckbox(fontSize: 11),
+          ),
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
@@ -1195,12 +1202,14 @@ class _CmControlPanel extends StatelessWidget {
   }
 
   void handleDisconnect() {
+    if (!client.authorized) exelixisClearAlwaysAllow();
     bind.cmCloseConnection(connId: client.id);
   }
 
   void handleAccept(BuildContext context) {
     final model = Provider.of<ServerModel>(context, listen: false);
     model.sendLoginResponse(client, true);
+    exelixisApplyAlwaysAllow();
   }
 
   void handleElevate(BuildContext context) {

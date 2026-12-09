@@ -27,6 +27,7 @@ import '../widgets/button.dart';
 import '../widgets/exelixis_register.dart';
 import 'package:flutter_hbb/common/widgets/exelixis_update.dart';
 import 'package:flutter_hbb/common/widgets/exelixis_help.dart';
+import 'package:flutter_hbb/common/widgets/exelixis_approval.dart';
 
 class DesktopHomePage extends StatefulWidget {
   const DesktopHomePage({Key? key}) : super(key: key);
@@ -100,6 +101,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 10, 12, 2),
           child: exelixisHelpButton(context, wide: true),
+        ),
+      if (isIncomingOnly)
+        const Padding(
+          padding: EdgeInsets.fromLTRB(16, 6, 8, 0),
+          child: ExelixisAutoAllowSwitch(),
         ),
       if (isIncomingOnly)
         Align(

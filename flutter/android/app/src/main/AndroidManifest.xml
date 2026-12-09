@@ -30,6 +30,8 @@
         android:name=".MainApplication"
         android:icon="@mipmap/ic_launcher"
         android:label="Exelixisnet IT Support"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true">
 

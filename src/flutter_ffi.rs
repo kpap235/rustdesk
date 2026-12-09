@@ -3229,3 +3229,14 @@ pub fn exelixis_check_update() -> String {
 pub fn exelixis_call_for_help(message: String) -> String {
     crate::exelixis::call_for_help(message)
 }
+
+/// True when technicians may connect without the customer approving each time.
+/// Blocking (asks the service), so call it off the UI thread.
+pub fn exelixis_auto_allow() -> bool {
+    crate::exelixis::auto_allow()
+}
+
+/// Saves the customer's choice: connect without asking (true) or ask every time.
+pub fn exelixis_set_auto_allow(on: bool) {
+    crate::exelixis::set_auto_allow(on)
+}

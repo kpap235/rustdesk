@@ -200,6 +200,7 @@
   .pill.live { background: var(--live-soft); color: var(--live); }
   .pill.live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: pulse 2s ease-in-out infinite; }
   .pill.idle { color: var(--muted); padding-left: 0; }
+  .pill.kind-a { background: rgba(214,138,20,.16); color: #9a5f00; font-size: 11px; padding: 1px 8px; margin-left: 8px; }
   .pill.kind-q { background: rgba(194,31,58,.12); color: #C21F3A; font-size: 11px; padding: 1px 8px; margin-left: 8px; }
   .pill.kind-f { background: rgba(11,79,163,.12); color: #0B4FA3; font-size: 11px; padding: 1px 8px; margin-left: 8px; }
   .pill.kind-m { background: rgba(93,107,133,.16); color: var(--muted); font-size: 11px; padding: 1px 8px; margin-left: 8px; }
@@ -1042,6 +1043,7 @@ function pcRow(d) {
   const badges = kindPill
     + (ver ? `<span class="pill ver">v${esc(ver)}</span>` : '')
     + (d.needs_update ? '<span class="pill kind-u">Update</span>' : '')
+    + (d.approval === 'ask' ? '<span class="pill kind-a" title="The customer must press Accept on their screen before you get in">Asks first</span>' : '')
     + (d.hidden ? '<span class="pill kind-h">Hidden</span>' : '')
     + (d.hidden_sup ? '<span class="pill kind-h">Admin-only</span>' : '');
   const state = d.in_session

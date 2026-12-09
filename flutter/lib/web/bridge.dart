@@ -2109,4 +2109,9 @@ class RustdeskImpl {
 
   Future<String> exelixisCallForHelp({required String message, dynamic hint}) =>
       Future.value('Not supported on web');
+
+  Future<bool> exelixisAutoAllow({dynamic hint}) => Future.value(false);
+
+  Future<void> exelixisSetAutoAllow({required bool on, dynamic hint}) =>
+      Future.value();
 }

@@ -12,6 +12,7 @@ import 'package:window_manager/window_manager.dart';
 
 import '../common.dart';
 import '../common/formatter/id_formatter.dart';
+import '../common/widgets/exelixis_approval.dart';
 import '../desktop/pages/server_page.dart' as desktop;
 import '../desktop/widgets/tabbar_widget.dart';
 import '../mobile/pages/server_page.dart';
@@ -602,8 +603,16 @@ class ServerModel with ChangeNotifier {
                   : "Share screen",
       'Do you accept?',
       'android_new_connection_tip',
-      () => sendLoginResponse(client, false),
-      () => sendLoginResponse(client, true),
+      () {
+        exelixisClearAlwaysAllow();
+        sendLoginResponse(client, false);
+      },
+      () {
+        sendLoginResponse(client, true);
+        exelixisApplyAlwaysAllow();
+      },
+      // Exelixisnet QuickSupport: "do not ask again" under the request.
+      extra: exelixisAlwaysAllowCheckbox(fontSize: 13),
     );
   }
 
@@ -624,7 +633,8 @@ class ServerModel with ChangeNotifier {
   }
 
   showClientDialog(Client client, String title, String contentTitle,
-      String content, VoidCallback onCancel, VoidCallback onSubmit) {
+      String content, VoidCallback onCancel, VoidCallback onSubmit,
+      {Widget? extra}) {
     parent.target?.dialogManager.show((setState, close, context) {
       cancel() {
         onCancel();
@@ -653,6 +663,8 @@ class ServerModel with ChangeNotifier {
               translate(content),
               style: Theme.of(globalKey.currentContext!).textTheme.bodyMedium,
             ),
+            if (extra != null && approveMode != 'password')
+              Padding(padding: const EdgeInsets.only(top: 10), child: extra),
           ],
         ),
         actions: [

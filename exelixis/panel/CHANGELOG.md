@@ -3,6 +3,13 @@
 The newest version is at the top; its number is the panel's version.
 To release a panel change: add a section here, then update the VPS.
 
+## 2.4.0 — 2026-12-09
+- **"Asks first" badge.** exQuickSupport 1.6.0 lets the customer approve each connection
+  (or tick "do not ask again"). Computers that still need the customer to press Accept
+  show an **Asks first** badge in the list, so you know somebody has to be at the screen.
+- The panel accepts the new access password a computer creates each time it registers
+  again (app 1.6.0 no longer keeps a readable copy of it).
+
 ## 2.3.0 — 2026-11-30
 - **Strict code and security review — hardening release.** No setup changes; existing
   sign-ins, passwords and two-factor keep working.

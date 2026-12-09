@@ -12,6 +12,27 @@ version was already released, so every release has its own number and notes.
 
 Based on RustDesk (AGPL-3.0); the RustDesk version each release is built on is shown in brackets.
 
+## 1.6.0 — 2026-12-09 (RustDesk 1.5.1)
+
+### exQuickSupport (Windows and Android)
+- **The customer approves the connection.** When a technician connects, the customer sees
+  the request and presses **Accept**. Next to it there is a tick box — *"Να μην ερωτηθώ ξανά ·
+  Do not ask again"*. Ticked once, technicians connect automatically from then on.
+- A switch on the home screen shows the current choice and lets the customer turn
+  "connect without asking" on or off at any time.
+- Computers that were already set up before this version keep connecting without a question,
+  so nothing changes for existing customers until they flip the switch. New installs ask.
+- The panel (2.4.0 or newer) shows an **Asks first** badge on computers that need approval.
+
+### Security
+- **The access password is no longer kept in readable form on the customer's computer.**
+  Older versions saved a copy in the app's settings; it is deleted on first start. Only a
+  salted hash remains, and the panel receives the password once, at registration.
+- Whenever a computer has to register again it now makes a **new** access password
+  (24 characters instead of 14), so an old or leaked one stops working.
+- The update prompt only opens secure (`https://`) download links.
+- Android: app data is excluded from device/cloud backups.
+
 ## 1.5.1 — 2026-11-12 (RustDesk 1.5.1)
 
 ### App (Android)
