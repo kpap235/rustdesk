@@ -12,6 +12,14 @@ version was already released, so every release has its own number and notes.
 
 Based on RustDesk (AGPL-3.0); the RustDesk version each release is built on is shown in brackets.
 
+## 1.7.1 — 2026-12-09 (RustDesk 1.5.5)
+
+### App (Android)
+- **Release-signed APK.** The Android app is now signed with Exelixis Net's own key, which
+  removes the Google Play Protect block on the debug-signed build. Because the signature
+  changes, customers who have an older build must uninstall it once before installing this one.
+- Complete set of downloads again (1.7.0 was published without the universal and armv7 APK).
+
 ## 1.7.0 — 2026-12-09 (RustDesk 1.5.5)
 
 ### App (Windows and Android)
