@@ -12,6 +12,12 @@ version was already released, so every release has its own number and notes.
 
 Based on RustDesk (AGPL-3.0); the RustDesk version each release is built on is shown in brackets.
 
+## 1.7.2 — 2026-12-09 (RustDesk 1.5.5)
+
+### App (Android)
+- Complete, release-signed Android downloads (1.7.1 was published for Windows only because
+  the Android signing step failed).
+
 ## 1.7.1 — 2026-12-09 (RustDesk 1.5.5)
 
 ### App (Android)
