@@ -12,6 +12,12 @@ version was already released, so every release has its own number and notes.
 
 Based on RustDesk (AGPL-3.0); the RustDesk version each release is built on is shown in brackets.
 
+## 1.7.0 — 2026-12-09 (RustDesk 1.5.5)
+
+### App (Windows and Android)
+- **Rebuilt on RustDesk 1.5.5** (was 1.5.1): all upstream fixes and security updates from
+  1.5.2 – 1.5.5 are included. Everything from 1.6.0 below is included too.
+
 ## 1.6.0 — 2026-12-09 (RustDesk 1.5.1)
 
 ### exQuickSupport (Windows and Android)

@@ -15,7 +15,6 @@ import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
 import '../../desktop/widgets/material_mod_popup_menu.dart' as mod_menu;
 import '../../desktop/widgets/popup_menu.dart';
-import 'request_approval_menu.dart';
 import 'dart:math' as math;
 
 typedef PopupMenuEntryBuilder = Future<List<mod_menu.PopupMenuEntry<String>>>
@@ -294,7 +293,7 @@ class _PeerCardState extends State<_PeerCard>
       elevation: 0,
       margin: EdgeInsets.zero,
       // to-do: memory leak here, more investigation needed.
-      // Continious rebuilds of `Obx()` will cause memory leak here.
+      // Continuous rebuilds of `Obx()` will cause memory leak here.
       // The simple demo does not have this issue.
       child: Obx(
         () => Container(
@@ -579,18 +578,22 @@ abstract class BasePeerCard extends StatelessWidget {
     final List<MenuEntryBase<String>> menuItems = [
       _connectAction(context),
       _transferFileAction(context),
-      _viewCameraAction(context),
-      _terminalAction(context),
+      if (!isViewCameraMenuHidden()) _viewCameraAction(context),
+      if (!isTerminalMenuHidden()) _terminalAction(context),
     ];
 
-    if (peer.platform == kPeerPlatformWindows) {
+    if (peer.platform == kPeerPlatformWindows && !isTerminalMenuHidden()) {
       menuItems.add(_terminalRunAsAdminAction(context));
     }
 
-    if (isDesktop && peer.platform != kPeerPlatformAndroid) {
+    if (isDesktop &&
+        peer.platform != kPeerPlatformAndroid &&
+        !isTcpTunnelingMenuHidden()) {
       menuItems.add(_tcpTunnelingAction(context));
     }
-    if (isWindows && peer.platform == kPeerPlatformWindows) {
+    if (isWindows &&
+        peer.platform == kPeerPlatformWindows &&
+        !isTcpTunnelingMenuHidden()) {
       menuItems.add(_rdpAction(context, peer.id));
     }
     menuItems.add(MenuEntryDivider<String>());
@@ -658,19 +661,25 @@ abstract class BasePeerCard extends StatelessWidget {
           loginMethod: 'request-approval',
         );
 
-    return RequestApprovalMenu(
-      title: translate('Request approval'),
+    return MenuEntrySubMenu<String>(
+      text: translate('Request approval'),
+      dismissParentOnCanceled: true,
+      arrowScale: 1.0,
       padding: menuPadding,
       entries: [
         action('Connect'),
         action('Transfer file', isFileTransfer: true),
-        action('View camera', isViewCamera: true),
-        action('Terminal', isTerminal: true),
-        if (peer.platform == kPeerPlatformWindows)
+        if (!isViewCameraMenuHidden()) action('View camera', isViewCamera: true),
+        if (!isTerminalMenuHidden()) action('Terminal', isTerminal: true),
+        if (peer.platform == kPeerPlatformWindows && !isTerminalMenuHidden())
           action('Terminal (Run as administrator)', isTerminalRunAsAdmin: true),
-        if (isDesktop && peer.platform != kPeerPlatformAndroid)
+        if (isDesktop &&
+            peer.platform != kPeerPlatformAndroid &&
+            !isTcpTunnelingMenuHidden())
           action('TCP tunneling', isTcpTunneling: true),
-        if (isWindows && peer.platform == kPeerPlatformWindows)
+        if (isWindows &&
+            peer.platform == kPeerPlatformWindows &&
+            !isTcpTunnelingMenuHidden())
           action('RDP', isRDP: true),
       ],
     );
