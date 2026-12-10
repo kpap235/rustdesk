@@ -14,9 +14,13 @@ Based on RustDesk (AGPL-3.0); the RustDesk version each release is built on is s
 
 ## 1.7.2 — 2026-12-09 (RustDesk 1.5.5)
 
-### App (Android)
+### App (Windows and Android)
+- **The right version number everywhere.** The Windows file properties and the Android app
+  info now show "Exelixisnet IT Support 1.7.2" instead of "RustDesk 1.5.5" (the RustDesk
+  version it is built on is still shown in brackets on the home screen).
 - Complete, release-signed Android downloads (1.7.1 was published for Windows only because
-  the Android signing step failed).
+  the Android signing step failed). A release is now published only when every download
+  was built, so the download links never point at a missing file.
 
 ## 1.7.1 — 2026-12-09 (RustDesk 1.5.5)
 

@@ -118,6 +118,7 @@ jobs:
       FULL: ${{ needs.config.outputs.exe_full }}
       QUICK: ${{ needs.config.outputs.exe_quick }}
       TNAME: ${{ needs.config.outputs.name }}
+      ANDROID: ${{ inputs.android }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Collect, rename and publish ${{ env.TAG }}
@@ -144,6 +145,13 @@ jobs:
           done
           ls -l dist
           [ -n "$(ls dist)" ] || { echo "::error::No build files were produced"; exit 1; }
+          # Never publish a partial release: the download links always point at the
+          # newest release, so a missing file there would be a broken link for customers.
+          NEED="${FULL}.exe ${QUICK}.exe"
+          if [ "$ANDROID" = "true" ]; then NEED="$NEED ${QUICK}.apk ${QUICK}-arm64.apk ${QUICK}-armv7.apk"; fi
+          for f in $NEED; do
+            [ -f "dist/$f" ] || { echo "::error::$f was not built - not publishing $TAG. Fix the failed build and run it again."; exit 1; }
+          done
           # Release notes: this version's section of the change log
           awk -v v="$V" '$0 ~ "^## "v" " {on=1; next} /^## / {on=0} on' exelixis/CHANGELOG.md > notes.md
           RD=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)

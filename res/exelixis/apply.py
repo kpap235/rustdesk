@@ -68,6 +68,53 @@ PATCHES = [
 ]
 
 
+# Our release number (exelixis/VERSION, passed in by the workflow). Used for the
+# version people see: Windows file properties and the Android app's version.
+EXELIXIS_VERSION = os.environ.get("EXELIXIS_VERSION", "").strip()
+DISPLAY_NAME = "Exelixisnet IT Support" if APP_NAME == "exSupport" else APP_NAME
+
+
+def apply_version() -> int:
+    """Puts our release number and name where Windows and Android show them.
+
+    The pubspec version feeds the Windows program's file version and the Android
+    app's versionName/versionCode. The versionCode (major*10000+minor*100+patch)
+    is always higher than RustDesk's own build numbers, so updates install."""
+    if not re.fullmatch(r"\d+\.\d+\.\d+", EXELIXIS_VERSION):
+        print("no EXELIXIS_VERSION: keeping the RustDesk version numbers")
+        return 0
+    major, minor, patch = (int(x) for x in EXELIXIS_VERSION.split("."))
+    code = major * 10000 + minor * 100 + patch
+    pubspec = os.path.join(ROOT, "flutter", "pubspec.yaml")
+    with open(pubspec, encoding="utf-8") as f:
+        src = f.read()
+    src, n = re.subn(r"(?m)^version: .*$", f"version: {EXELIXIS_VERSION}+{code}", src, count=1)
+    if n != 1:
+        print("ERROR: no version line in flutter/pubspec.yaml")
+        return 1
+    with open(pubspec, "w", encoding="utf-8", newline="\n") as f:
+        f.write(src)
+    print(f"patched: pubspec version {EXELIXIS_VERSION}+{code}")
+
+    rc = os.path.join(ROOT, "flutter", "windows", "runner", "Runner.rc")
+    if os.path.exists(rc):
+        with open(rc, encoding="utf-8", errors="surrogateescape") as f:
+            src = f.read()
+        for key, val in (("CompanyName", DISPLAY_NAME),
+                         ("FileDescription", f"{DISPLAY_NAME} (based on RustDesk)"),
+                         ("ProductName", DISPLAY_NAME)):
+            src = re.sub(rf'(VALUE "{key}", )"[^"]*"', lambda m: m.group(1) + f'"{val}"', src)
+        with open(rc, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            f.write(src)
+        print(f"patched: Windows program name {DISPLAY_NAME}")
+    os.environ["EXELIXIS_DISPLAY_NAME"] = DISPLAY_NAME
+    gh_env = os.environ.get("GITHUB_ENV")
+    if gh_env:
+        with open(gh_env, "a", encoding="utf-8") as f:
+            f.write(f"EXELIXIS_DISPLAY_NAME={DISPLAY_NAME}\n")
+    return 0
+
+
 def main() -> int:
     if not os.path.exists(CONFIG_RS):
         print(f"ERROR: {CONFIG_RS} not found - were submodules checked out?")
@@ -82,6 +129,8 @@ def main() -> int:
         print(f"patched: {replacement}")
     with open(CONFIG_RS, "w", encoding="utf-8", newline="\n") as f:
         f.write(src)
+    if apply_version() != 0:
+        return 1
     print("Exelixisnet settings applied.")
     return 0
 
