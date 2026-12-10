@@ -525,7 +525,7 @@
       <div class="finder">
         <label class="search">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          <input id="search" type="search" placeholder="Search by name, computer, ID or phone" autocomplete="off" aria-label="Search customers">
+          <input id="search" type="search" name="computer-filter" placeholder="Search by name, computer, ID or phone" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore data-bwignore aria-label="Search customers">
         </label>
         <div class="seg" role="group" aria-label="Filter">
           <button data-filter="all" class="on">All</button>
@@ -662,6 +662,9 @@
           <h2>Change password</h2>
           <p class="lead">At least 10 characters.</p>
           <form id="pwForm">
+            <!-- Tells the browser's password manager whose password this is, so it does not
+                 drop the sign-in name into some other box on the page. -->
+            <input type="text" class="acct-name" autocomplete="username" tabindex="-1" aria-hidden="true" readonly style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none">
             <label class="field"><span>Current password</span><input type="password" id="pwCur" required autocomplete="current-password"></label>
             <label class="field"><span>New password</span><input type="password" id="pwNew" minlength="10" required autocomplete="new-password"></label>
             <button class="btn btn-primary">Change password</button>
@@ -676,7 +679,10 @@
           <div id="tfaOff">
             <div class="req hidden" id="forced2fa" role="status" style="margin-bottom:14px"><div class="txt"><strong>Two-factor sign-in is required here</strong><div class="sub">Set it up below to start using the console.</div></div></div>
             <p class="lead">This console opens every customer's computer, so protect it with a code from your phone.</p>
-            <label class="field" id="tfaPwWrap"><span>Your password, to confirm it is you</span><input type="password" id="tfaPw" autocomplete="current-password"></label>
+            <form id="tfaPwForm">
+              <input type="text" class="acct-name" autocomplete="username" tabindex="-1" aria-hidden="true" readonly style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none">
+              <label class="field" id="tfaPwWrap"><span>Your password, to confirm it is you</span><input type="password" id="tfaPw" autocomplete="current-password"></label>
+            </form>
             <button class="btn btn-primary" id="tfaStart">Set up two-factor</button>
             <div class="err" id="tfaStartErr" role="alert"></div>
             <div id="tfaSetup" class="hidden">
@@ -995,6 +1001,9 @@ async function start() {
   brand = await fetchBrand(me.tenant); applyChrome(brand);
   $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
   $('#whoName').textContent = me.full_name || me.username;
+  document.querySelectorAll('.acct-name').forEach(el => { el.value = me.username; });
+  // Password managers fill a moment after the page appears: check a few times.
+  [0, 300, 1000, 2500, 5000].forEach(ms => setTimeout(clearAutofilledSearch, ms));
   $('#panelVer').textContent = me.panel_version ? `Panel version ${me.panel_version}` : '';
   document.querySelectorAll('.admin-only').forEach(el => el.classList.toggle('hidden', me.role !== 'admin'));
   document.querySelectorAll('.manager-only').forEach(el => el.classList.toggle('hidden', me.role === 'tech'));
@@ -1095,7 +1104,17 @@ function renderDevices() {
     $('#devRows').innerHTML = rows.map(pcRow).join('');
   }
 }
-$('#search').oninput = renderDevices;
+// A browser's password manager may drop the sign-in name into the search box after
+// login. Only text that a person typed, pasted or dictated is kept.
+let searchTyped = false;
+['keydown', 'paste', 'drop', 'compositionstart', 'beforeinput'].forEach(ev =>
+  $('#search').addEventListener(ev, () => { searchTyped = true; }));
+function clearAutofilledSearch() {
+  if (!searchTyped && $('#search').value) { $('#search').value = ''; renderDevices(); }
+}
+$('#search').addEventListener('change', clearAutofilledSearch);
+$('#search').addEventListener('focus', clearAutofilledSearch);
+$('#search').oninput = () => { if (!searchTyped && $('#search').value) $('#search').value = ''; renderDevices(); };
 document.querySelectorAll('.seg button').forEach(b => b.onclick = () => {
   filter = b.dataset.filter;
   document.querySelectorAll('.seg button').forEach(x => x.classList.toggle('on', x === b));
@@ -1225,6 +1244,7 @@ $('#pwForm').addEventListener('submit', async (e) => {
   try { await api('/api/me/password', { method: 'POST', body: { current: $('#pwCur').value, new: $('#pwNew').value } }); e.target.reset(); toast('Password changed'); }
   catch (err) { $('#pwErr').textContent = err.message; }
 });
+$('#tfaPwForm').addEventListener('submit', (e) => { e.preventDefault(); $('#tfaStart').click(); });
 $('#tfaStart').onclick = async () => {
   $('#tfaStartErr').textContent = '';
   let r;

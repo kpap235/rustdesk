@@ -672,9 +672,13 @@ def tenant_currency(t: sqlite3.Row) -> str:
 
 
 def tenant_downloads(t: sqlite3.Row) -> dict:
+    quick = t["download_quick"] or DEFAULT_DOWNLOADS["download_quick"]
     return {
         "exsupport": t["download_exsupport"] or DEFAULT_DOWNLOADS["download_exsupport"],
-        "quick": t["download_quick"] or DEFAULT_DOWNLOADS["download_quick"],
+        "quick": quick,
+        # /get/windows was the customer link before exQuickSupport got its own name
+        # (panel 1.3.0); links sent out back then must keep working.
+        "windows": quick,
         "android": t["download_android"] or DEFAULT_DOWNLOADS["download_android"],
     }
 
