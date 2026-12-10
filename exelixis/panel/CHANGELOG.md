@@ -3,6 +3,12 @@
 The newest version is at the top; its number is the panel's version.
 To release a panel change: add a section here, then update the VPS.
 
+## 2.4.1 — 2026-12-10
+- **Search box no longer shows your sign-in name after login.** The browser's password
+  manager used to drop the saved username (for example "admin") into the Computers search
+  box, which also hid most of the list. The box now keeps only what you type, and the
+  password forms tell the browser where the username belongs.
+
 ## 2.4.0 — 2026-12-09
 - **"Asks first" badge.** exQuickSupport 1.6.0 lets the customer approve each connection
   (or tick "do not ask again"). Computers that still need the customer to press Accept
