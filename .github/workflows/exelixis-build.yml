@@ -132,7 +132,8 @@ jobs:
           # Android is always the customer build. Names are stable (no version),
           # so releases/latest/download/<name> always points at the newest build.
           for f in staging/*; do
-            n=$(basename "$f")
+            # Release-signed APKs are named *-signed.apk; treat them like the unsigned names.
+            n=$(basename "$f" | sed 's/-signed\.apk$/.apk/')
             case "$n" in
               *-x86_64.exe)    cp "$f" "dist/${FULL}.exe"; cp "$f" "dist/${QUICK}.exe" ;;
               *-aarch64.exe)   cp "$f" "dist/${FULL}-arm64.exe"; cp "$f" "dist/${QUICK}-arm64.exe" ;;
