@@ -3,6 +3,10 @@
 The newest version is at the top; its number is the panel's version.
 To release a panel change: add a section here, then update the VPS.
 
+## 2.4.2 — 2026-12-10
+- The old customer link **/get/windows** works again (it leads to exQuickSupport for
+  Windows, like /get/quick).
+
 ## 2.4.1 — 2026-12-10
 - **Search box no longer shows your sign-in name after login.** The browser's password
   manager used to drop the saved username (for example "admin") into the Computers search
